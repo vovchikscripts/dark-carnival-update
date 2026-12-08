@@ -1,7 +1,7 @@
 -- Dark Carnival, Act 2: self-play, hero select/ready/upgrades & fast post-game disconnect,
 -- combo, Sniper, build helper and Mystery Shuffle helper in one script.
 -- Бот v2.4
-local DC_VERSION = "2.4.2"
+local DC_VERSION = "2.4.3"
 -- Settings: Miscellaneous > Other > Dark Carnival (5 tabs).
 -- Coordinates with Umbrella's built-in Dark Carnival dodger, auto-search and Minigames Helpers.
 
@@ -24,22 +24,37 @@ end
 -- in this file, and module locals are not visible across module boundaries.
 local __pchan = {sig = nil, since = 0}
 
+function __reset_pchan()
+	__pchan.sig, __pchan.since = nil, 0
+end
+
 function __hero_channel_like(hero)
 	if not hero then return false end
 	-- Native channels are always trustworthy.
 	if NPC.IsChannellingAbility(hero) then __pchan.sig, __pchan.since = nil, 0; return true end
-	-- Loose substring match for Dark Carnival's pseudo-channels (outpost capture / chest / box).
-	-- Bounded on purpose: a stray permanent aura containing "channel"/"captur" used to pin this
-	-- true forever, so the brain never re-issued orders and the outpost never got attacked.
-	-- Real pseudo-channels last under ~7s. We track the modifier SET: a new/changed pseudo-channel
-	-- set re-arms protection, a stale one expires after PSEUDO_CAP seconds of game time.
-	local PSEUDO_CAP = 9.5
+	-- Strict pseudo-channel match for Dark Carnival channels (outpost / chest / box) —
+	-- explicitly EXCLUDE post-capture buffs/cooldowns/auras (which used to freeze hero AFK for 5-10s after capture!).
+	local PSEUDO_CAP = 6.5
 	local names = {}
 	for _, m in ipairs(NPC.GetModifiers(hero) or {}) do
 		local mn = (Modifier.GetName(m) or ""):lower()
-		if mn:find("channel", 1, true) or mn:find("captur", 1, true)
-			or mn:find("outpost", 1, true) or mn:find("teleport_then_delete", 1, true) then
-			names[#names + 1] = mn
+		local is_post_or_buff = mn:find("complete", 1, true) or mn:find("captured", 1, true)
+			or mn:find("buff", 1, true) or mn:find("bonus", 1, true) or mn:find("cooldown", 1, true)
+			or mn:find("reward", 1, true) or mn:find("aura", 1, true) or mn:find("done", 1, true)
+			or mn:find("finished", 1, true) or mn:find("speed", 1, true) or mn:find("damage", 1, true)
+			or mn:find("armor", 1, true) or mn:find("regen", 1, true) or mn:find("heal", 1, true)
+			or mn:find("affix", 1, true) or mn:find("watcher", 1, true) or mn:find("souvenir", 1, true)
+		if not is_post_or_buff then
+			local dur = Modifier.GetDuration(m) or 0
+			-- Real channel modifiers have short bounded duration (0..10.5s), never permanent (-1) or long 15..60s buffs!
+			if dur >= 0 and dur <= 10.5 then
+				if mn:find("channel_outpost", 1, true) or mn:find("channeling", 1, true)
+					or mn:find("channelling", 1, true) or mn:find("capturing", 1, true)
+					or mn:find("open_chest", 1, true) or mn:find("channel_chest", 1, true)
+					or mn:find("teleport_then_delete", 1, true) then
+					names[#names + 1] = mn
+				end
+			end
 		end
 	end
 	if #names == 0 then __pchan.sig, __pchan.since = nil, 0; return false end
@@ -2257,7 +2272,7 @@ local SPEED_KEYS = {"speed", "projectile_speed", "arrow_speed", "wave_speed", "d
 local SKIP = {"_stop$", "_release$", "_end$", "_cancel$", "^kunkka_return", "return_chakram", "^invoker_quas", "^invoker_wex",
 	"^invoker_exort", "^invoker_invoke", "ghost_walk", "^mirana_invis", "switch_weapons", "timber_chain", "minefield_sign",
 	"companion_run", "crystal_clone", "^hoodwink_sharpshooter", "switch_stance", "^mirana_leap", "^dark_carnival_respawn$",
-	"^largo_", "^dc_largo_"}
+	"largo_song", "amphibian_rhapsody", "bullbelly", "hotfeet", "island_elixir", "good_vibrations"}
 -- spells that save a life: only on ourselves, only when it is about to end
 local SAVES = {shallow_grave = true, false_promise = true}
 
@@ -2304,16 +2319,20 @@ end
 ---@param ability userdata
 ---@return {kind: string, radius: number, width: number, length: number, speed: number, delay: number, range: number}|nil
 function fight.spell_info(ability)
-	local flags = Ability.GetBehavior(ability) or 0
+	local flags = Ability.GetBehavior(ability, false) or Ability.GetBehavior(ability) or 0
 	local ability_name = (Ability.GetName(ability) or ""):lower()
-	if has(flags, B_PASSIVE) or has(flags, B_ATTACK) and not has(flags, B_NO_TARGET) and not has(flags, B_POINT) then return nil end
+	local has_active = has(flags, B_NO_TARGET) or has(flags, B_POINT) or has(flags, B_UNIT) or has(flags, B_TOGGLE)
+	if (has(flags, B_PASSIVE) or has(flags, B_ATTACK)) and not has_active then return nil end
 	local info = {
 		radius = special(ability, RADIUS_KEYS),
 		width = 0, length = 0,
 		speed = special(ability, SPEED_KEYS),
-		delay = Ability.GetCastPoint(ability, true) or 0,
+		delay = Ability.GetCastPoint(ability, false) or Ability.GetCastPoint(ability, true) or 0,
 		range = Ability.GetCastRange(ability) or 0,
 	}
+	if ability_name:find("counter_helix", 1, true) and info.radius <= 0 then
+		info.radius = 275
+	end
 	local enemy_unit = has(flags, B_UNIT) and has(Ability.GetTargetTeam(ability) or 0, TEAM_ENEMY_BIT)
 	if ability_name:find("ion_shell", 1, true) or ability_name:find("bristling_shield", 1, true) then
 		-- Dark Seer's shell («щиток»): a carrier buff; it wants a DURABLE FRIENDLY BODY, never a creep.
@@ -2518,8 +2537,8 @@ local function mark(ability)
 	sent[Entity.GetIndex(ability)] = GameRules.GetGameTime()
 end
 
--- Spells that provide high value even on a single chasing target (wards, mines, persistent AoE zones)
-local SINGLE_OK = {"plague_ward", "land_mines", "sticky_bomb", "the_calling", "frogstomp", "shrapnel", "ion_shell"}
+-- Spells that provide high value even on a single chasing target (wards, mines, persistent AoE zones, active Counter Helix)
+local SINGLE_OK = {"plague_ward", "land_mines", "sticky_bomb", "the_calling", "frogstomp", "shrapnel", "ion_shell", "counter_helix"}
 
 local function single_ok_spell(ability)
 	local name = Ability.GetName(ability) or ""
@@ -2591,7 +2610,7 @@ local function worth(score, hits, ctx, ability)
 	if hits >= ctx.min_hits or (#ctx.units < ctx.min_hits and hits >= #ctx.units) then return true end
 	if ability and not Ability.IsUltimate(ability) then
 		local cd = Ability.GetCooldownLength(ability) or 0
-		if single_ok_spell(ability) and ctx.mana >= 0.18 then return true end
+		if single_ok_spell(ability) and (ctx.mana >= 0.18 or (Ability.GetManaCost(ability) or 0) <= 0) then return true end
 		if cd <= 16 and ((ctx.kiting and ctx.mana >= 0.25) or (ctx.caster and ctx.mana >= 0.36)) and score >= 1 then
 			return true
 		end
@@ -2955,7 +2974,13 @@ end
 -- or a crowd that is not already dying stands around us. Songs themselves are kept rolling on
 -- the beat all fight long, creeps included - so the ability bar never sits idle - and Largo
 -- steps out of song mode once there is nothing worth singing to, so he can attack again.
-local largo_mem = {next_beat = 0, on = false, leave_at = nil, last_seen = 0, toggled_on_at = 0, last_toggle = 0, song_since = 0}
+local largo_mem = {
+	next_beat = 0, on = false, leave_at = nil, last_seen = 0,
+	toggled_on_at = 0, last_toggle = 0, song_since = 0,
+	ult_mode = nil, pending_toggle = nil,
+	beat_t0 = nil, last_beat_idx = 0, phase_off = 0, phase_locked = false,
+	last_groovin_stacks = 0, last_groovin_die = 0, check_hit_at = 0, miss_streak = 0,
+}
 
 local function largo_kit(hero)
 	local ult, blitz, hustle, elixir, frog, lick, croak
@@ -2968,9 +2993,9 @@ local function largo_kit(hero)
 					ult = ab
 				elseif not blitz and (n:find("bullbelly", 1, true) or n:find("blitz", 1, true) or n:find("fight_song", 1, true) or (n:find("largo", 1, true) and n:find("song_1", 1, true))) then
 					blitz = ab
-				elseif not hustle and (n:find("hotfeet", 1, true) or n:find("hustle", 1, true) or n:find("speed_song", 1, true) or (n:find("largo", 1, true) and n:find("song_2", 1, true))) then
+				elseif not hustle and (n:find("hotfeet", 1, true) or n:find("hustle", 1, true) or n:find("speed_song", 1, true) or n:find("double_time", 1, true) or (n:find("largo", 1, true) and n:find("song_2", 1, true))) then
 					hustle = ab
-				elseif not elixir and (n:find("island", 1, true) or n:find("elixir", 1, true) or n:find("healing_song", 1, true) or (n:find("largo", 1, true) and n:find("song_3", 1, true))) then
+				elseif not elixir and (n:find("island", 1, true) or n:find("elixir", 1, true) or n:find("good_vibrations", 1, true) or n:find("vibrat", 1, true) or n:find("healing_song", 1, true) or n:find("heal_song", 1, true) or (n:find("largo", 1, true) and n:find("song_3", 1, true))) then
 					elixir = ab
 				elseif not frog and n:find("frogstomp", 1, true) then
 					frog = ab
@@ -2981,6 +3006,20 @@ local function largo_kit(hero)
 				end
 			end
 		end
+	end
+	-- Slot fallback while singing: Amphibian Rhapsody always swaps slots 0/1/2 (Q/W/E) to the 3 song buttons!
+	if not blitz or not hustle or not elixir then
+		local q, w, e = NPC.GetAbilityByIndex(hero, 0), NPC.GetAbilityByIndex(hero, 1), NPC.GetAbilityByIndex(hero, 2)
+		local function is_song_slot(ab)
+			if not ab or Ability.IsHidden(ab) then return false end
+			local n = (Ability.GetName(ab) or ""):lower()
+			return n:find("song", 1, true) ~= nil or (n:find("largo", 1, true) ~= nil
+				and not n:find("frogstomp", 1, true) and not n:find("lick", 1, true)
+				and not n:find("croak", 1, true) and not n:find("amphibian", 1, true) and not n:find("rhapsody", 1, true))
+		end
+		if not blitz and is_song_slot(q) then blitz = q end
+		if not hustle and is_song_slot(w) then hustle = w end
+		if not elixir and is_song_slot(e) then elixir = e end
 	end
 	if ult and not blitz and not hustle and not elixir and not largo_mem.diag and Log and Log.Write then
 		largo_mem.diag = true
@@ -2999,34 +3038,329 @@ local function largo_log(fmt, ...)
 	if Log and Log.Write then Log.Write("[DC-Largo] " .. string.format(fmt, ...)) end
 end
 
-local function largo_is_singing(hero, ult, blitz, hustle, elixir, t)
+local function largo_rhapsody_mod(hero, since_t)
+	local best, best_ct = nil, -1
+	for _, m in ipairs(NPC.GetModifiers(hero) or {}) do
+		local mn = (Modifier.GetName(m) or ""):lower()
+		if (mn:find("amphibian_rhapsody", 1, true) or mn:find("largo_rhapsody", 1, true))
+			and not mn:find("cooldown", 1, true) and not mn:find("groovin", 1, true)
+			and not mn:find("passive", 1, true) and not mn:find("tracker", 1, true)
+			and not mn:find("intrinsic", 1, true) and not mn:find("aura", 1, true) then
+			local ct = Modifier.GetCreationTime(m) or 0
+			if (not since_t or since_t <= 0 or ct >= since_t - 2.0) and ct > best_ct then
+				best, best_ct = m, ct
+			end
+		end
+	end
+	return best
+end
+
+local function largo_groovin_state(hero)
+	local stacks, die, applied = 0, 0, 0
+	for _, m in ipairs(NPC.GetModifiers(hero) or {}) do
+		local mn = (Modifier.GetName(m) or ""):lower()
+		if mn:find("groovin", 1, true) or mn:find("fight_song", 1, true) or mn:find("bullbelly", 1, true)
+			or mn:find("healing_song", 1, true) or mn:find("island_elixir", 1, true)
+			or mn:find("good_vibrations", 1, true) or mn:find("vibrat", 1, true)
+			or mn:find("double_time", 1, true) or mn:find("hotfeet", 1, true) then
+			local sc = Modifier.GetStackCount(m) or 0
+			local dt = Modifier.GetDieTime(m) or 0
+			local ap = (Modifier.GetLastAppliedTime and Modifier.GetLastAppliedTime(m)) or 0
+			if sc > stacks then stacks = sc end
+			if dt > die then die = dt end
+			if ap > applied then applied = ap end
+		end
+	end
+	return stacks, die, applied
+end
+
+local function largo_is_singing(hero, ult, blitz, hustle, elixir, t, frog, lick, croak)
+	-- 1) Authoritative check: when Amphibian Rhapsody is ON, song slots (Q/W/E) become unhidden!
+	for _, s in ipairs({blitz, hustle, elixir}) do
+		if s and not Ability.IsHidden(s) then
+			return true
+		end
+	end
+	-- 2) Authoritative check: if the ult toggle state itself is ON
 	if ult then
 		local ok_ts, tv = pcall(Ability.GetToggleState, ult)
 		if ok_ts and tv == true then return true end
 	end
-	for _, s in ipairs({blitz, hustle, elixir}) do
-		if s and not Ability.IsHidden(s) and Ability.IsActivated(s) and Ability.GetLevel(s) > 0 then
-			return true
+	-- 3) Authoritative check: if any basic ability (Frogstomp/Lick/Croak) is visible, we are 100% NOT singing!
+	--    (Never trust a passive/tracker modifier containing "amphibian_rhapsody" while basic spells are showing!)
+	for _, b in ipairs({frog, lick, croak}) do
+		if b and not Ability.IsHidden(b) then
+			return false
 		end
 	end
-	for _, m in ipairs(NPC.GetModifiers(hero) or {}) do
-		local mn = (Modifier.GetName(m) or ""):lower()
-		if (mn:find("amphibian_rhapsody", 1, true) or mn:find("largo_rhapsody", 1, true)) and not mn:find("cooldown", 1, true) then
-			return true
-		end
-	end
-	if largo_mem.toggled_on_at and (t - largo_mem.toggled_on_at) < 0.45 then
+	if largo_mem.toggled_on_at and (t - largo_mem.toggled_on_at) < 0.35 then
 		return true
 	end
 	return false
 end
 
-local function largo_has_double_time(hero)
-	for _, m in ipairs(NPC.GetModifiers(hero) or {}) do
-		local mn = (Modifier.GetName(m) or ""):lower()
-		if mn:find("double_time", 1, true) then return true end
+local function largo_beat_interval(hero, ult, rmod)
+	-- 1) If the active Rhapsody modifier has an explicit server ThinkInterval in [0.45..2.0], trust it!
+	if rmod and Modifier.GetThinkInterval then
+		local ok_ti, ti = pcall(Modifier.GetThinkInterval, rmod)
+		if ok_ti and type(ti) == "number" and ti >= 0.45 and ti <= 2.0 then
+			return ti
+		end
+	end
+	if ult then
+		local lvl = Ability.GetLevel(ult)
+		if lvl and lvl > 0 then
+			for _, k in ipairs({"rhythm_interval", "beat_interval", "song_interval", "beat_period", "rhythm_period", "interval", "tempo"}) do
+				local ok, v = pcall(Ability.GetLevelSpecialValueFor, ult, k)
+				if ok and type(v) == "number" and v >= 0.45 and v <= 2.0 then
+					return v
+				end
+			end
+		end
+	end
+	-- Standard Amphibian Rhapsody tempo is 1.00s (60 BPM); note that largo_song_double_time is the W move-speed song, NOT 2x tempo!
+	return 1.00
+end
+
+-- Auto-adapt Toggle vs CastNoTarget for Amphibian Rhapsody; use push=false so external dodger scripts never block instant songs/toggle!
+local function largo_switch_ult(hero, ult, push, tag, want_on, t)
+	local target_ab = ult
+	-- When turning OFF, check if a dedicated visible end/stop/cancel sub-ability appeared
+	if not want_on then
+		for i = 0, 25 do
+			local ab = NPC.GetAbilityByIndex(hero, i)
+			if ab and ab ~= ult and not Ability.IsHidden(ab) and Ability.IsActivated(ab) then
+				local n = (Ability.GetName(ab) or ""):lower()
+				if (n:find("rhapsody", 1, true) or n:find("amphibian", 1, true))
+					and (n:find("end", 1, true) or n:find("stop", 1, true) or n:find("cancel", 1, true) or n:find("off", 1, true)) then
+					target_ab = ab
+					break
+				end
+			end
+		end
+	end
+	local uflags = Ability.GetBehavior(target_ab, false) or Ability.GetBehavior(target_ab, true) or 0
+	if not largo_mem.ult_mode then
+		largo_mem.ult_mode = has(uflags, B_TOGGLE) and "toggle" or "cast"
+	end
+	local mode = (target_ab ~= ult) and "cast" or largo_mem.ult_mode
+	local ok_c, err_c
+	if mode == "toggle" then
+		ok_c, err_c = pcall(Ability.Toggle, target_ab, false, false, true, tag)
+	else
+		ok_c, err_c = pcall(Ability.CastNoTarget, target_ab, false, false, true, tag)
+	end
+	if not ok_c then
+		largo_log("ошибка переключения ульта (%s): %s", mode, tostring(err_c))
+	end
+	mark(target_ab)
+	largo_mem.last_toggle = t
+	largo_mem.pending_toggle = {want = want_on, at = t, mode = mode, uflags = uflags, name = Ability.GetName(target_ab) or "?"}
+end
+
+local function largo_note_ready(hero, s)
+	if not s or Ability.IsHidden(s) then return false end
+	local last = sent[Entity.GetIndex(s)]
+	if last and GameRules.GetGameTime() - last < 0.22 then return false end
+	local mana = NPC.GetMana(hero) or 0
+	if Ability.IsCastable(s, mana) then return true end
+	-- Fallback for swapped Rhapsody sub-abilities whose static level may report 0 while activated!
+	if Ability.IsActivated(s) and (Ability.GetCooldown(s) or 0) <= 0.05 and mana >= (Ability.GetManaCost(s) or 0) then
+		return true
 	end
 	return false
+end
+
+local function largo_dump_song_diag(hero, ult, blitz, hustle, elixir, t, rmod)
+	if largo_mem.diag_song or not (Log and Log.Write) then return end
+	largo_mem.diag_song = true
+	local sn = {}
+	local mana = NPC.GetMana(hero) or 0
+	for _, s in ipairs({blitz, hustle, elixir}) do
+		if s then
+			sn[#sn + 1] = string.format("%s(h=%s,a=%s,l=%d,cd=%.2f,mc=%.0f,c=%s)",
+				tostring(Ability.GetName(s)),
+				tostring(Ability.IsHidden(s)), tostring(Ability.IsActivated(s)),
+				Ability.GetLevel(s) or 0, Ability.GetCooldown(s) or 0,
+				Ability.GetManaCost(s) or 0, tostring(Ability.IsCastable(s, mana)))
+		end
+	end
+	local rm_name = rmod and (Modifier.GetName(rmod) or "?") or "nil"
+	local rm_ti = (rmod and Modifier.GetThinkInterval and select(2, pcall(Modifier.GetThinkInterval, rmod))) or 0
+	local rm_pt = (rmod and Modifier.GetPreviousTick and select(2, pcall(Modifier.GetPreviousTick, rmod))) or 0
+	local rm_ct = (rmod and Modifier.GetCreationTime(rmod)) or 0
+	local mods_s = {}
+	for _, m in ipairs(NPC.GetModifiers(hero) or {}) do
+		local mn = Modifier.GetName(m) or ""
+		if mn:lower():find("largo", 1, true) or mn:lower():find("rhapsody", 1, true) or mn:lower():find("groov", 1, true) or mn:lower():find("song", 1, true) then
+			mods_s[#mods_s + 1] = string.format("%s(ct=%.2f,st=%d)", mn, Modifier.GetCreationTime(m) or 0, Modifier.GetStackCount(m) or 0)
+		end
+	end
+	largo_log("вход в ноты: beat=%.2f rmod=%s(ct=%.2f,ti=%.2f,pt=%.2f) songs=[%s] mods=[%s]",
+		largo_beat_interval(hero, ult, rmod), rm_name, rm_ct, tonumber(rm_ti) or 0, tonumber(rm_pt) or 0,
+		table.concat(sn, ", "), table.concat(mods_s, ", "))
+end
+
+local function largo_has_buff(hero, pats)
+	for _, m in ipairs(NPC.GetModifiers(hero) or {}) do
+		local mn = (Modifier.GetName(m) or ""):lower()
+		for _, p in ipairs(pats) do
+			if mn:find(p, 1, true) then return true end
+		end
+	end
+	return false
+end
+
+-- Capture rhythm beat particles on Largo if Dota 2 spawns one per beat
+function fight.largo_on_particle(data)
+	if not data or not data.name then return end
+	local nm = data.name:lower()
+	if not (nm:find("largo", 1, true) or nm:find("rhapsody", 1, true)) then return end
+	local hero = Heroes.GetLocal()
+	if not hero or not Entity.IsAlive(hero) then return end
+	if data.entity and data.entity ~= hero and data.entityForModifiers and data.entityForModifiers ~= hero then return end
+	if largo_mem.on then
+		local t = GameRules.GetGameTime()
+		if nm:find("beat", 1, true) or nm:find("rhythm", 1, true) or nm:find("pulse", 1, true) or nm:find("tempo", 1, true) or nm:find("ring", 1, true) then
+			if largo_mem.last_beat_fx and (t - largo_mem.last_beat_fx) >= 0.45 and (t - largo_mem.last_beat_fx) <= 2.0 then
+				largo_mem.fx_beat_interval = t - largo_mem.last_beat_fx
+			end
+			largo_mem.last_beat_fx = t
+		end
+		largo_mem.fx_seen = largo_mem.fx_seen or {}
+		if not largo_mem.fx_seen[nm] and (largo_mem.fx_seen_n or 0) < 4 then
+			largo_mem.fx_seen[nm] = true
+			largo_mem.fx_seen_n = (largo_mem.fx_seen_n or 0) + 1
+			largo_log("fx: %s (dt=%.2f)", nm, t - (largo_mem.beat_t0 or t))
+		end
+	end
+end
+
+-- Phase-locked beat strummer (called at full OnUpdate frame rate AND inside fight.largo_step!)
+local function largo_strum_on_beat(hero, ult, blitz, hustle, elixir, ctx, t)
+	if NPC.HasState(hero, SILENCED) then return false end
+	local rmod = largo_rhapsody_mod(hero, largo_mem.song_since or t)
+	local beat = largo_mem.fx_beat_interval or largo_beat_interval(hero, ult, rmod)
+
+	-- Auto-calibrate phase offset after EVERY strum (recognizes Groovin' stack gain, buff refresh, AND LastAppliedTime!)
+	if largo_mem.check_hit_at and largo_mem.check_hit_at > 0 and t >= largo_mem.check_hit_at then
+		largo_mem.check_hit_at = 0
+		local st_now, die_now, app_now = largo_groovin_state(hero)
+		local prev_st = largo_mem.last_groovin_stacks or 0
+		local prev_die = largo_mem.last_groovin_die or 0
+		local prev_app = largo_mem.last_groovin_app or 0
+		local lost_stack = prev_st > 0 and st_now < prev_st
+		local hit = (st_now > prev_st)
+			or (die_now > prev_die + 0.10)
+			or (app_now > prev_app + 0.10)
+			or (not lost_stack and prev_st >= 5 and st_now >= 5)
+		if (largo_mem.strum_logs or 0) < 6 then
+			largo_mem.strum_logs = (largo_mem.strum_logs or 0) + 1
+			largo_log("нота %s #%d -> %s (st=%d->%d die=%.2f->%.2f off=%.2f)",
+				tostring(largo_mem.last_note_name or "?"), largo_mem.last_beat_idx or 0,
+				hit and "HIT" or "MISS", prev_st, st_now, prev_die, die_now, largo_mem.phase_off or 0)
+		end
+		if hit then
+			largo_mem.phase_locked = true
+			largo_mem.miss_streak = 0
+		else
+			largo_mem.miss_streak = (largo_mem.miss_streak or 0) + 1
+			-- Once phase is locked, only recalibrate if we actually LOST Groovin' stacks or missed 3 beats in a row!
+			if (not largo_mem.phase_locked and largo_mem.miss_streak >= 1)
+				or (lost_stack and largo_mem.miss_streak >= 2)
+				or largo_mem.miss_streak >= 3 then
+				largo_mem.miss_streak = 0
+				largo_mem.phase_locked = false
+				largo_mem.phase_off = ((largo_mem.phase_off or 0) + 0.16) % beat
+				largo_mem.last_beat_idx = math.floor(((t - (largo_mem.beat_t0 or t) - largo_mem.phase_off) + 0.04) / beat)
+			end
+		end
+	end
+
+	local t0 = (rmod and Modifier.GetCreationTime(rmod)) or largo_mem.beat_t0 or largo_mem.song_since or t
+	if not largo_mem.beat_t0 or math.abs(t0 - largo_mem.beat_t0) > 0.02 then
+		largo_mem.beat_t0 = t0
+		largo_mem.last_beat_idx = math.max(0, math.floor((t - t0 - (largo_mem.phase_off or 0)) / beat))
+	end
+	local off = largo_mem.phase_off or 0
+	local elapsed = t - t0 - off
+	if elapsed < beat * 0.70 then return false end
+	local beat_idx = math.floor((elapsed + 0.04) / beat)
+	if beat_idx < 1 or beat_idx <= (largo_mem.last_beat_idx or 0) then return false end
+	local beat_t = t0 + off + beat_idx * beat
+	-- Fire right ON the beat [beat_t - 0.01s .. beat_t + 0.32s] (never early before the server window opens!)
+	if t < beat_t - 0.01 then return false end
+	if t > beat_t + 0.32 then
+		-- Missed this window while stunned/silenced: skip cleanly to the next beat without strumming off-beat!
+		largo_mem.last_beat_idx = beat_idx
+		return false
+	end
+
+	local ahp = ally_stats(ctx)
+	local hurt_team = ctx.hp < 0.72 or ahp < 0.72
+	local hx, hy = origin(hero)
+	local close_press = largo_mem.last_close_press == true
+	if ctx.units and #ctx.units > 0 then
+		close_press = false
+		for _, u in ipairs(ctx.units) do
+			if dist(hx, hy, u.x, u.y) <= 360 then close_press = true; break end
+		end
+	end
+	local want_kite = ctx.kiting == true or largo_mem.last_kiting == true
+	local need_speed_buff = hustle ~= nil and not largo_has_buff(hero, {"hotfeet", "hustle", "speed_song", "double_time"})
+	local pref
+	if hurt_team then
+		pref = {elixir, hustle, blitz}
+	elseif want_kite or (ctx.hp < 0.66 and close_press) or (need_speed_buff and (beat_idx % 3 == 2)) then
+		pref = {hustle, blitz, elixir}
+	else
+		pref = {blitz, hustle, elixir}
+	end
+	local note = nil
+	for _, s in ipairs(pref) do
+		if largo_note_ready(hero, s) then note = s; break end
+	end
+	if not note then
+		if (largo_mem.noready_logs or 0) < 3 then
+			largo_mem.noready_logs = (largo_mem.noready_logs or 0) + 1
+			largo_dump_song_diag(hero, ult, blitz, hustle, elixir, t, rmod)
+			largo_log("нет готовой ноты на бите #%d (mana=%.0f)", beat_idx, NPC.GetMana(hero) or 0)
+		end
+		return false
+	end
+
+	largo_mem.last_groovin_stacks, largo_mem.last_groovin_die, largo_mem.last_groovin_app = largo_groovin_state(hero)
+	largo_mem.last_note_name = Ability.GetName(note) or "?"
+	local function cast_song_ab(ab)
+		local flags = Ability.GetBehavior(ab, false) or Ability.GetBehavior(ab, true) or 0
+		-- Pass push=false for instant no-target songs so external dodger/OnPrepareUnitOrders hooks never drop beat inputs!
+		-- Check B_NO_TARGET FIRST so AoE no-target songs like largo_song_good_vibrations always fire via CastNoTarget!
+		if has(flags, B_NO_TARGET) then
+			Ability.CastNoTarget(ab, false, false, true, ctx.tag)
+		elseif has(flags, B_POINT) then
+			Ability.CastPosition(ab, Vector(hx, hy, Entity.GetAbsOrigin(hero).z), false, false, true, ctx.tag)
+		elseif has(flags, B_UNIT) then
+			Ability.CastTarget(ab, hero, false, false, true, ctx.tag)
+		else
+			Ability.CastNoTarget(ab, false, false, true, ctx.tag)
+		end
+		mark(ab)
+	end
+	cast_song_ab(note)
+	-- Aghanim's Scepter lets Largo strum TWO different songs on the exact same beat!
+	local has_scepter = (NPC.HasScepter and NPC.HasScepter(hero))
+		or NPC.HasModifier(hero, "modifier_item_ultimate_scepter_consumed")
+	if has_scepter then
+		for _, s2 in ipairs(pref) do
+			if s2 and s2 ~= note and largo_note_ready(hero, s2) then
+				cast_song_ab(s2)
+				break
+			end
+		end
+	end
+	largo_mem.last_beat_idx = beat_idx
+	largo_mem.check_hit_at = t + math.min(0.28, beat * 0.38)
+	return true
 end
 
 ---@return string|nil "song" when a song/ult/basic cast went out, "songmode" while inside the Rhapsody, nil for a normal kit
@@ -3037,32 +3371,58 @@ function fight.largo_step(hero, ctx)
 	if (largo_mem.last_seen or 0) > t + 30 then
 		largo_mem.next_beat, largo_mem.on, largo_mem.leave_at, largo_mem.diag = 0, false, nil, false
 		largo_mem.toggled_on_at, largo_mem.last_toggle, largo_mem.song_since = 0, 0, 0
+		largo_mem.ult_mode, largo_mem.pending_toggle = nil, nil
+		largo_mem.beat_t0, largo_mem.last_beat_idx, largo_mem.phase_off, largo_mem.phase_locked = nil, 0, 0, false
+		largo_mem.check_hit_at, largo_mem.miss_streak = 0, 0
 	end
 	largo_mem.last_seen = t
 
-	local in_song = largo_is_singing(hero, ult, blitz, hustle, elixir, t)
+	local in_song = largo_is_singing(hero, ult, blitz, hustle, elixir, t, frog, lick, croak)
+	-- Verify whether our last ult toggle/cast actually switched Rhapsody; if not, flip mode (toggle <-> cast)!
+	if largo_mem.pending_toggle and (t - largo_mem.pending_toggle.at) >= 0.45 then
+		if in_song ~= largo_mem.pending_toggle.want then
+			largo_mem.ult_mode = (largo_mem.pending_toggle.mode == "toggle") and "cast" or "toggle"
+			local ok_ts, tv = pcall(Ability.GetToggleState, ult)
+			largo_log("переключили режим ульта -> %s (ab=%s fl=%s ts=%s want=%s in=%s)",
+				largo_mem.ult_mode, tostring(largo_mem.pending_toggle.name),
+				tostring(largo_mem.pending_toggle.uflags), tostring(ok_ts and tv or "?"),
+				tostring(largo_mem.pending_toggle.want), tostring(in_song))
+		end
+		largo_mem.pending_toggle = nil
+	end
 	if in_song and not largo_mem.on then
 		largo_mem.song_since = t
+		local rmod = largo_rhapsody_mod(hero, t)
+		largo_mem.beat_t0 = (rmod and Modifier.GetCreationTime(rmod)) or t
+		largo_mem.last_beat_idx = 0
+		largo_dump_song_diag(hero, ult, blitz, hustle, elixir, t, rmod)
 	elseif not in_song then
 		largo_mem.song_since = 0
 		largo_mem.leave_at = nil
+		largo_mem.beat_t0 = nil
+		largo_mem.last_beat_idx = 0
 	end
 	largo_mem.on = in_song
 
 	local bossish, heavy = false, 0
+	local hx, hy = origin(hero)
+	local close_p = false
 	for _, u in ipairs(ctx.units) do
 		if u.big or u.hero then
 			bossish = true
 		elseif (u.hits_to_kill or 99) > 1.4 then
 			heavy = heavy + 1
 		end
+		if dist(hx, hy, u.x, u.y) <= 360 then close_p = true end
 	end
+	largo_mem.last_kiting = ctx.kiting == true
+	largo_mem.last_close_press = close_p
+	largo_mem.in_fight_until = (#ctx.units > 0) and (t + 2.0) or largo_mem.in_fight_until
 	local ahp, _, low_ally = ally_stats(ctx)
-	local hurt_team = ctx.hp < 0.65 or ahp < 0.65
+	local hurt_team = ctx.hp < 0.72 or ahp < 0.72
 	local urgent_heal = ctx.hp < 0.48 or ahp < 0.48
 	local has_songs = (blitz or hustle or elixir) ~= nil
 	local silenced = NPC.HasState(hero, SILENCED)
-	local hx, hy = origin(hero)
 	local cr_bonus = NPC.GetCastRangeBonus(hero) or 0
 	local TEAM_FRIEND = Enum.TargetTeam.DOTA_UNIT_TARGET_TEAM_FRIENDLY
 	local TEAM_ENEMY = Enum.TargetTeam.DOTA_UNIT_TARGET_TEAM_ENEMY
@@ -3100,108 +3460,99 @@ function fight.largo_step(hero, ctx)
 
 	if not in_song then
 		-- 1) ALWAYS unload basic skills (Croak of Genius -> Frogstomp -> Catchy Lick) BEFORE entering Rhapsody!
-		--    (Skip during critical emergency heal when Rhapsody Island Elixir is immediately needed, or while dodging!)
+		--    Return "basic" + cast_point so fight_step holds long enough for the cast animation to finish!
 		if not ctx.dodge_only and not silenced and #ctx.units > 0 and not (urgent_heal and has_songs and ult and ready(hero, ult)) then
 			-- 1a) Croak of Genius: friendly buff (mana cost reduction + bonus spell echo damage) or enemy cast if reworked
 			if croak and ready(hero, croak) then
-				local cflags = Ability.GetBehavior(croak, true) or Ability.GetBehavior(croak) or 0
-				local cteam = Ability.GetTargetTeam(croak, true) or 0
-				local worth_croak = bossish or #ctx.units >= 2 or (frog and ready(hero, frog)) or (ult and ready(hero, ult))
-				if worth_croak then
-					if has(cflags, B_NO_TARGET) then
-						Ability.CastNoTarget(croak, false, ctx.push == true, true, ctx.tag)
-						mark(croak)
-						largo_log("Croak of Genius (self)")
-						return "song"
-					elseif has(cflags, B_UNIT) and (cteam == TEAM_FRIEND or cteam == TEAM_BOTH or cteam == 0) then
-						-- Prefer buffing Largo himself right before Frogstomp/Rhapsody, or an unbuffed nearby allied hero!
-						local rng = spell_range(croak, 800)
-						local ally_tgt = nil
-						if not has_croak_buff(hero) then
-							ally_tgt = hero
-						else
-							local team = Entity.GetTeamNum(hero)
-							local best_ad = math.huge
-							for _, a in ipairs(Heroes.InRadius(Entity.GetAbsOrigin(hero), rng + 40, team, Enum.TeamType.TEAM_FRIEND, true, true) or {}) do
-								if a ~= hero and Entity.IsAlive(a) and not NPC.IsIllusion(a) and not has_croak_buff(a) then
-									local ax, ay = origin(a)
-									local ad = dist(hx, hy, ax, ay)
-									if ad < best_ad then ally_tgt, best_ad = a, ad end
-								end
+				local cflags = Ability.GetBehavior(croak, false) or Ability.GetBehavior(croak, true) or 0
+				local cteam = Ability.GetTargetTeam(croak, false) or Ability.GetTargetTeam(croak, true) or 0
+				local cp = Ability.GetCastPoint(croak, false) or Ability.GetCastPoint(croak, true) or 0.2
+				local c_enemy_only = has(cteam, TEAM_ENEMY_BIT) and not has(cteam, TEAM_FRIEND)
+				if has(cflags, B_NO_TARGET) then
+					Ability.CastNoTarget(croak, false, ctx.push == true, true, ctx.tag)
+					mark(croak)
+					return "basic", cp
+				elseif has(cflags, B_UNIT) and not c_enemy_only then
+					local rng = spell_range(croak, 800)
+					local ally_tgt = nil
+					if not has_croak_buff(hero) then
+						ally_tgt = hero
+					else
+						local team = Entity.GetTeamNum(hero)
+						local best_ad = math.huge
+						for _, a in ipairs(Heroes.InRadius(Entity.GetAbsOrigin(hero), rng + 40, team, Enum.TeamType.TEAM_FRIEND, true, true) or {}) do
+							if a ~= hero and Entity.IsAlive(a) and not NPC.IsIllusion(a) and not has_croak_buff(a) then
+								local ax, ay = origin(a)
+								local ad = dist(hx, hy, ax, ay)
+								if ad < best_ad then ally_tgt, best_ad = a, ad end
 							end
 						end
-						if ally_tgt then
-							Ability.CastTarget(croak, ally_tgt, false, ctx.push == true, true, ctx.tag)
-							mark(croak)
-							largo_log("Croak of Genius -> %s", ally_tgt == hero and "self" or "ally")
-							return "song"
-						end
-					elseif has(cflags, B_UNIT) and cteam == TEAM_ENEMY then
-						local et = best_enemy_for(croak, 900)
-						if et then
-							Ability.CastTarget(croak, et.npc, false, ctx.push == true, true, ctx.tag)
-							mark(croak)
-							largo_log("Croak of Genius (enemy)")
-							return "song"
-						end
-					elseif has(cflags, B_POINT) then
-						local et = best_enemy_for(croak, 900)
-						if et then
-							cast_point(croak, et.x, et.y, ctx)
-							largo_log("Croak of Genius (point)")
-							return "song"
-						end
+					end
+					if ally_tgt then
+						Ability.CastTarget(croak, ally_tgt, false, ctx.push == true, true, ctx.tag)
+						mark(croak)
+						return "basic", cp
+					end
+				elseif has(cflags, B_UNIT) and c_enemy_only then
+					local et = best_enemy_for(croak, 900)
+					if et then
+						Ability.CastTarget(croak, et.npc, false, ctx.push == true, true, ctx.tag)
+						mark(croak)
+						return "basic", cp
+					end
+				elseif has(cflags, B_POINT) then
+					local et = best_enemy_for(croak, 900)
+					if et then
+						cast_point(croak, et.x, et.y, ctx)
+						return "basic", cp
 					end
 				end
 			end
 
-			-- 1b) Frogstomp: primary AoE clear + mini-stun zone (cast on clusters, bosses, or healthy single targets!)
+			-- 1b) Frogstomp: primary AoE clear + mini-stun zone
 			if frog and ready(hero, frog) then
-				local fflags = Ability.GetBehavior(frog, true) or Ability.GetBehavior(frog) or 0
+				local fflags = Ability.GetBehavior(frog, false) or Ability.GetBehavior(frog, true) or 0
+				local cp = Ability.GetCastPoint(frog, false) or Ability.GetCastPoint(frog, true) or 0.25
 				local radius = special(frog, RADIUS_KEYS) or 0
 				if radius <= 0 then radius = 260 end
 				if has(fflags, B_POINT) then
 					local range = spell_range(frog, 950)
-					local bx, by, score, hits = fight.best_circle(hx, hy, ctx.units, radius, range,
-						Ability.GetCastPoint(frog, true) or 0, ctx.focus)
-					if bx and (hits >= 2 or (hits >= 1 and (bossish or (score or 0) >= 1.3))) then
+					local bx, by, score, hits = fight.best_circle(hx, hy, ctx.units, radius, range, cp, ctx.focus)
+					if bx and hits >= 1 then
 						cast_point(frog, bx, by, ctx)
-						largo_log("Frogstomp (%d цели)", hits or 0)
-						return "song"
+						return "basic", cp
 					end
 					local ft = best_enemy_for(frog, 950)
-					if ft and (bossish or (ft.hits_to_kill or 99) > 1.5 or #ctx.units >= 2) then
+					if ft then
 						cast_point(frog, ft.x, ft.y, ctx)
-						largo_log("Frogstomp (target)")
-						return "song"
+						return "basic", cp
 					end
 				elseif has(fflags, B_NO_TARGET) then
 					local near_f = 0
 					for _, u in ipairs(ctx.units) do
-						if not u.immune and dist(hx, hy, u.x, u.y) <= radius + (u.hull or 24) + 60 then
+						if not u.immune and dist(hx, hy, u.x, u.y) <= radius + (u.hull or 24) + 80 then
 							near_f = near_f + 1
 						end
 					end
-					if near_f >= 2 or (near_f >= 1 and bossish) then
+					if near_f >= 1 then
 						Ability.CastNoTarget(frog, false, ctx.push == true, true, ctx.tag)
 						mark(frog)
-						largo_log("Frogstomp (no-target)")
-						return "song"
+						return "basic", cp
 					end
 				elseif has(fflags, B_UNIT) then
 					local ft = best_enemy_for(frog, 950)
 					if ft then
 						Ability.CastTarget(frog, ft.npc, false, ctx.push == true, true, ctx.tag)
 						mark(frog)
-						largo_log("Frogstomp (unit)")
-						return "song"
+						return "basic", cp
 					end
 				end
 			end
 
 			-- 1c) Catchy Lick: pull + damage + dispel/heal on best in-range enemy
 			if lick and ready(hero, lick) then
-				local lflags = Ability.GetBehavior(lick, true) or Ability.GetBehavior(lick) or 0
+				local lflags = Ability.GetBehavior(lick, false) or Ability.GetBehavior(lick, true) or 0
+				local cp = Ability.GetCastPoint(lick, false) or Ability.GetCastPoint(lick, true) or 0.25
 				local lt = best_enemy_for(lick, 750)
 				if lt then
 					if has(lflags, B_UNIT) then
@@ -3212,8 +3563,7 @@ function fight.largo_step(hero, ctx)
 						Ability.CastNoTarget(lick, false, ctx.push == true, true, ctx.tag)
 					end
 					mark(lick)
-					largo_log("Catchy Lick")
-					return "song"
+					return "basic", cp
 				end
 			end
 		end
@@ -3222,16 +3572,13 @@ function fight.largo_step(hero, ctx)
 		local want_song = ((not ctx.dodge_only and (bossish or hurt_team or (#ctx.units >= 3 and heavy >= 2)))
 			or (ctx.dodge_only and urgent_heal)) and ctx.mana >= 0.15
 		if want_song and has_songs and ult and Ability.GetLevel(ult) > 0 and ready(hero, ult)
-			and (t - (largo_mem.last_toggle or 0)) >= 1.5 then
-			pcall(Ability.Toggle, ult, false, ctx.push == true, true, ctx.tag)
-			mark(ult)
-			largo_mem.on = true
+			and (t - (largo_mem.last_toggle or 0)) >= 1.8 then
+			largo_switch_ult(hero, ult, ctx.push, ctx.tag, true, t)
+			-- Do NOT prematurely lock largo_mem.on / beat_t0 before the server actually enters Rhapsody:
+			-- let frame-accurate largo_beat_tick capture the exact server activation tick & modifier CreationTime!
 			largo_mem.toggled_on_at = t
-			largo_mem.last_toggle = t
-			largo_mem.song_since = t
-			largo_mem.next_beat = t + 0.15
 			largo_mem.leave_at = nil
-			largo_log("врубили ноты (boss=%s hp=%.2f ahp=%.2f)", tostring(bossish), ctx.hp, ahp)
+			largo_log("врубили ноты [r5] (boss=%s hp=%.2f ahp=%.2f)", tostring(bossish), ctx.hp, ahp)
 			return "song"
 		end
 		return nil
@@ -3239,15 +3586,12 @@ function fight.largo_step(hero, ctx)
 
 	-- Inside Amphibian Rhapsody: check if we should exit song mode (turning a toggle OFF costs 0 mana!)
 	local can_toggle_off = ult and Ability.GetLevel(ult) > 0 and not Ability.IsHidden(ult)
-		and (Ability.GetCooldown(ult) or 0) <= 0 and (t - (largo_mem.last_toggle or 0)) >= 1.5
+		and (Ability.GetCooldown(ult) or 0) <= 0 and (t - (largo_mem.last_toggle or 0)) >= 1.8
 	if #ctx.units == 0 and ctx.hp > 0.78 and ahp > 0.78 then
 		largo_mem.leave_at = largo_mem.leave_at or t
 		if t - largo_mem.leave_at >= 1.2 and can_toggle_off then
-			pcall(Ability.Toggle, ult, false, ctx.push == true, true, ctx.tag)
-			mark(ult)
-			largo_mem.on = false
+			largo_switch_ult(hero, ult, ctx.push, ctx.tag, false, t)
 			largo_mem.toggled_on_at = 0
-			largo_mem.last_toggle = t
 			largo_mem.leave_at = nil
 			largo_log("ноты выключены (бой закончен)")
 			return "song"
@@ -3256,72 +3600,80 @@ function fight.largo_step(hero, ctx)
 	end
 	largo_mem.leave_at = nil
 
-	-- Exit Rhapsody if out of mana, or periodically when Frogstomp/Croak are back off cooldown so Largo drops his burst!
+	-- Exit Rhapsody if out of mana, or after >= 8.5s when Frogstomp/Croak are back off cooldown
 	local basic_back = ((frog and Ability.GetLevel(frog) > 0 and (Ability.GetCooldown(frog) or 99) <= 0.1)
 		or (croak and Ability.GetLevel(croak) > 0 and (Ability.GetCooldown(croak) or 99) <= 0.1 and frog and (Ability.GetCooldown(frog) or 99) <= 1.5))
 	local cycle_out = basic_back and #ctx.units > 0 and not urgent_heal
-		and (t - (largo_mem.song_since or t)) >= 6.5 and ctx.mana >= 0.20
+		and (t - (largo_mem.song_since or t)) >= 8.5 and ctx.mana >= 0.22
 	if can_toggle_off and (ctx.mana < 0.08 or cycle_out) then
-		pcall(Ability.Toggle, ult, false, ctx.push == true, true, ctx.tag)
-		mark(ult)
-		largo_mem.on = false
+		largo_switch_ult(hero, ult, ctx.push, ctx.tag, false, t)
 		largo_mem.toggled_on_at = 0
-		largo_mem.last_toggle = t
 		largo_log(ctx.mana < 0.08 and "ноты выключены (мало маны)" or "выход из нот под Frogstomp/Croak")
 		return "song"
 	end
 
-	-- Strum on the beat: respect engine song cooldown when present, or adaptive beat interval (0.5s Double Time / 0.95s normal)
-	if silenced or t < largo_mem.next_beat then return "songmode" end
-	local close_press = false
-	for _, u in ipairs(ctx.units) do
-		if dist(hx, hy, u.x, u.y) <= 340 then close_press = true; break end
-	end
-	local pref = {}
-	if hurt_team then
-		pref = {elixir, hustle, blitz}
-	elseif ctx.kiting or (ctx.hp < 0.56 and close_press) then
-		pref = {hustle, elixir, blitz}
-	else
-		pref = {blitz, hustle, elixir}
-	end
-	local note = nil
-	for _, s in ipairs(pref) do
-		if s and ready(hero, s) then note = s; break end
-	end
-	if note then
-		local flags = Ability.GetBehavior(note, true) or Ability.GetBehavior(note) or 0
-		if has(flags, B_POINT) then
-			cast_point(note, hx, hy, ctx)
-		elseif has(flags, B_UNIT) then
-			Ability.CastTarget(note, hero, false, ctx.push == true, true, ctx.tag)
-			mark(note)
-		else
-			Ability.CastNoTarget(note, false, ctx.push == true, true, ctx.tag)
-			mark(note)
-		end
-		local cd_len = Ability.GetCooldownLength(note) or 0
-		local step_dt
-		if cd_len >= 0.25 then
-			step_dt = math.min(0.45, cd_len * 0.6)
-		else
-			step_dt = largo_has_double_time(hero) and 0.48 or 0.92
-		end
-		largo_mem.next_beat = t + step_dt
-		largo_log("нота %s", tostring(Ability.GetName(note)))
+	-- Strum on the exact phase-locked server beat!
+	if largo_strum_on_beat(hero, ult, blitz, hustle, elixir, ctx, t) then
 		return "song"
 	end
-	largo_mem.next_beat = t + 0.18
 	return "songmode"
+end
+
+-- Frame-accurate rhythm beat strummer (called directly from OnUpdate before the 0.1s think throttle!)
+function fight.largo_beat_tick(hero, tag, push)
+	if not hero or not Entity.IsAlive(hero) then return false end
+	local ult, blitz, hustle, elixir, frog, lick, croak = largo_kit(hero)
+	if not ult or not (blitz or hustle or elixir) then return false end
+	local t = GameRules.GetGameTime()
+	if (largo_mem.last_seen or 0) > t + 30 then
+		largo_mem.on, largo_mem.song_since, largo_mem.beat_t0, largo_mem.last_beat_idx = false, 0, nil, 0
+		largo_mem.phase_off, largo_mem.phase_locked, largo_mem.diag_song = 0, false, false
+	end
+	local in_song = largo_is_singing(hero, ult, blitz, hustle, elixir, t, frog, lick, croak)
+	if in_song and not largo_mem.on then
+		-- Frame-accurate capture (±16ms) of the exact moment Amphibian Rhapsody activates (manual or auto!)
+		largo_mem.on = true
+		largo_mem.song_since = t
+		local rmod = largo_rhapsody_mod(hero, t)
+		largo_mem.beat_t0 = (rmod and Modifier.GetCreationTime(rmod)) or t
+		largo_mem.last_beat_idx = 0
+		largo_dump_song_diag(hero, ult, blitz, hustle, elixir, t, rmod)
+	elseif not in_song then
+		if largo_mem.on then
+			largo_mem.on, largo_mem.song_since, largo_mem.beat_t0, largo_mem.last_beat_idx = false, 0, nil, 0
+		end
+		return false
+	end
+	local in_fight = largo_mem.in_fight_until and t <= largo_mem.in_fight_until
+	local units = {}
+	if not in_fight then
+		units = fight.enemies(hero, Entity.GetAbsOrigin(hero), 1100)
+		if #units > 0 then
+			largo_mem.in_fight_until = t + 2.0
+			in_fight = true
+		end
+	end
+	local ctx = fight.context(hero, units, nil, tag, push)
+	local ahp = ally_stats(ctx)
+	if not in_fight and ctx.hp >= 0.78 and ahp >= 0.78 then return false end
+	return largo_strum_on_beat(hero, ult, blitz, hustle, elixir, ctx, t)
 end
 
 -- Out-of-combat maintenance for Largo: heal injured team if already singing, or cleanly exit Rhapsody between waves
 function fight.largo_idle(hero, tag, push)
-	local ult, blitz, hustle, elixir = largo_kit(hero)
+	local ult, blitz, hustle, elixir, frog, lick, croak = largo_kit(hero)
 	if not ult then return false end
 	local t = GameRules.GetGameTime()
-	if not largo_is_singing(hero, ult, blitz, hustle, elixir, t) then
+	if not largo_is_singing(hero, ult, blitz, hustle, elixir, t, frog, lick, croak) then
 		largo_mem.on = false
+		return false
+	end
+	-- NEVER treat Largo as idle/out-of-combat when called from sustain() inside combat_step or while enemies are nearby!
+	if largo_mem.in_fight_until and t <= largo_mem.in_fight_until then
+		return false
+	end
+	if #fight.enemies(hero, Entity.GetAbsOrigin(hero), 1200) > 0 then
+		largo_mem.in_fight_until = t + 2.0
 		return false
 	end
 	local ctx = fight.context(hero, {}, nil, tag, push)
@@ -3485,9 +3837,15 @@ function fight.hero_spells(hero)
 		if ab then
 			local name = Ability.GetName(ab)
 			if not name:find("^special_bonus") and not name:find("^seasonal_") and not Ability.IsAttributes(ab) and not fight.skipped(name)
-				and not Ability.IsPassive(ab, true) and not (Ability.IsInnate(ab) and Ability.IsHidden(ab)) then
-				local flags = Ability.GetBehavior(ab, true) or 0
-				if not has(flags, B_HIDDEN) or not Ability.IsHidden(ab) then out[#out + 1] = ab end
+				and not (Ability.IsInnate(ab) and Ability.IsHidden(ab)) then
+				-- Use dynamic runtime behavior (`from_static_data = false`) so souvenirs/affixes that turn a static
+				-- passive (e.g. Axe's Counter Helix 3rd skill!) into an active pressable spell are detected & cast!
+				local dflags = Ability.GetBehavior(ab, false) or Ability.GetBehavior(ab) or 0
+				local has_active = has(dflags, B_NO_TARGET) or has(dflags, B_POINT) or has(dflags, B_UNIT) or has(dflags, B_TOGGLE)
+				local is_pass = Ability.IsPassive(ab, false) and not has_active
+				if not is_pass and (not has(dflags, B_HIDDEN) or not Ability.IsHidden(ab)) then
+					out[#out + 1] = ab
+				end
 			end
 		end
 	end
@@ -6102,6 +6460,17 @@ local function next_skill(hero)
 	local h_lvl = NPC.GetCurrentLevel(hero)
 	local npc_name = NPC.GetUnitName(hero)
 	local hkey = hero_key(hero)
+	-- Largo's trainable skills are cast by fight.largo_step (only skipped by the generic caster),
+	-- so NEVER block leveling Frogstomp / Croak of Genius / Catchy Lick / Amphibian Rhapsody!
+	local function train_skipped(nm)
+		if not nm or nm == "" then return false end
+		local ln = nm:lower()
+		if ln:find("largo", 1, true) and (ln:find("frogstomp", 1, true) or ln:find("croak", 1, true)
+			or ln:find("lick", 1, true) or ln:find("amphibian", 1, true) or ln:find("rhapsody", 1, true)) then
+			return false
+		end
+		return fight.skipped(nm)
+	end
 
 	-- 1) Live dc-build-brain skill_order (exact order used by winners at this difficulty)
 	local view = STATS and STATS.view and STATS.view(npc_name) or nil
@@ -6146,7 +6515,7 @@ local function next_skill(hero)
 						local blocked = run.train_blocked[idx]
 						local nm = Ability.GetName(ab) or ""
 						local is_dead_talent = nm:find("^special_bonus") ~= nil and nm:find("^special_bonus_attributes") == nil
-						local skip_early = fight.skipped(nm) and h_lvl < 12
+						local skip_early = train_skipped(nm) and h_lvl < 12
 						if (not is_dead_talent) and Ability.CanBeUpgraded(ab) and not (blocked and t < blocked) and not skip_early then
 							local is_ult = Ability.IsUltimate(ab)
 							if not chosen or (is_ult and not chosen_ult) then
@@ -6176,7 +6545,7 @@ local function next_skill(hero)
 		local blocked = ab and run.train_blocked[Entity.GetIndex(ab)]
 		if ab and Ability.CanBeUpgraded(ab) and not Ability.IsHidden(ab) and not (blocked and t < blocked) then
 			local name = Ability.GetName(ab)
-			local short = name:gsub("^" .. hkey .. "_", ""):gsub("_dc$", "")
+			local short = name:gsub("^dc_", ""):gsub("^" .. hkey .. "_", ""):gsub("_dc$", "")
 			local rank
 			if name:find("^special_bonus_attributes") then
 				rank = 700
@@ -6185,8 +6554,8 @@ local function next_skill(hero)
 				rank = nil
 			elseif name:find("^seasonal_") then
 				rank = nil
-			elseif fight.skipped(name) then
-				-- never cast by us (Timber Chain, Largo songs, etc.): save the point for one we do
+			elseif train_skipped(name) then
+				-- never cast by us (Timber Chain, etc.): save the point for one we do
 				rank = h_lvl >= 12 and 950 or nil
 			elseif Ability.IsUltimate(ab) then
 				rank = 0
@@ -6262,28 +6631,40 @@ end
 function plates.ally_info(hero)
 	local team = Entity.GetTeamNum(hero)
 	local peers, ready = {}, {}
+	local skip_entry = (not run.in_airlock) and (not backstage_open())
+	local function at_old_start(p)
+		if not skip_entry or not p then return false end
+		if plates.is_old_point and plates.is_old_point(p, 520) then return true end
+		return run.stage_start_pos ~= nil and (p - run.stage_start_pos):Length2D() < 560
+	end
 	for _, u in ipairs(NPCs.GetAll()) do
 		if u ~= hero and Entity.IsAlive(u) and Entity.GetTeamNum(u) == team and NPC.IsHero(u) and not NPC.IsIllusion(u) then
 			local p = Entity.GetAbsOrigin(u)
-			local is_r = NPC.HasModifier(u, PLATE) or NPC.HasModifier(u, "modifier_dark_carnival_tight_rope_ready")
-			local e = {unit = u, pos = p, ready = is_r}
+			local is_rope_r = NPC.HasModifier(u, "modifier_dark_carnival_tight_rope_ready")
+			local is_r = is_rope_r or (NPC.HasModifier(u, PLATE) and not at_old_start(p))
+			local e = {unit = u, pos = p, ready = is_r, old_start = at_old_start(p)}
 			peers[#peers + 1] = e
 			if is_r then ready[#ready + 1] = e end
 		end
 	end
-	-- Tightest cluster of >= 2 allies (within 780u of each other)
+	-- Tightest cluster of >= 2 allies (within 780u of each other); outside backstage prefer allies who moved off the old entrance
 	local cluster_center, cluster_n = nil, 0
-	for i = 1, #peers do
-		local sx, sy, sz, cnt = peers[i].pos.x, peers[i].pos.y, peers[i].pos.z, 1
-		for j = 1, #peers do
-			if j ~= i and (peers[j].pos - peers[i].pos):Length2D() <= 780 then
-				sx, sy, sz, cnt = sx + peers[j].pos.x, sy + peers[j].pos.y, sz + peers[j].pos.z, cnt + 1
+	for pass = 1, 2 do
+		for i = 1, #peers do
+			if pass == 2 or not peers[i].old_start then
+				local sx, sy, sz, cnt = peers[i].pos.x, peers[i].pos.y, peers[i].pos.z, 1
+				for j = 1, #peers do
+					if j ~= i and (pass == 2 or not peers[j].old_start) and (peers[j].pos - peers[i].pos):Length2D() <= 780 then
+						sx, sy, sz, cnt = sx + peers[j].pos.x, sy + peers[j].pos.y, sz + peers[j].pos.z, cnt + 1
+					end
+				end
+				if cnt >= 2 and cnt > cluster_n then
+					cluster_n = cnt
+					cluster_center = Vector(sx / cnt, sy / cnt, sz / cnt)
+				end
 			end
 		end
-		if cnt >= 2 and cnt > cluster_n then
-			cluster_n = cnt
-			cluster_center = Vector(sx / cnt, sy / cnt, sz / cnt)
-		end
+		if cluster_center then break end
 	end
 	return peers, ready, cluster_center, cluster_n
 end
@@ -6381,9 +6762,10 @@ function plates.find_cluster(hero, prefer_pos, max_dist, avoid_pos, avoid_r)
 					-- can sit on an impassable post/pillar), and use a heavy score penalty instead of hard-dropping
 					-- when it might be the only visible cluster in the room.
 					local any_path = true
-					if not skip and run.in_airlock and not has_ready then
-						if plates.is_old_point and plates.is_old_point(cvec, 290) then skip = true end
-						if not skip and plates.path_ok then
+					if not skip and not has_ready then
+						local old_r = run.in_airlock and 290 or ((not backstage_open()) and 520 or 0)
+						if old_r > 0 and plates.is_old_point and plates.is_old_point(cvec, old_r) then skip = true end
+						if not skip and run.in_airlock and plates.path_ok then
 							any_path = false
 							for _, pt in ipairs(pts) do
 								if plates.path_ok(hpos, pt) then any_path = true break end
@@ -8203,13 +8585,15 @@ end
 local function plate_spots(hero, airlock)
 	local _, ready, team_c = plates.ally_info(hero)
 	local c = airlock and Entity.GetAbsOrigin(airlock) or nil
+	local avoid_p = run.in_airlock and run.airlock_entry or ((not backstage_open()) and run.stage_start_pos or nil)
+	local avoid_r = run.in_airlock and 560 or 680
 	-- If an ally is already standing on a plate far from this airlock, locate their real button cluster
 	if ready[1] and (not c or (ready[1].pos - c):Length2D() > 550) then
-		local cl = plates.find_cluster(hero, ready[1].pos, 4200)
+		local cl = plates.find_cluster(hero, ready[1].pos, 4200, avoid_p, avoid_r)
 		if #cl >= 2 then return cl end
 	end
 	if not c then
-		return plates.find_cluster(hero, run.arrow or team_c, 4800, run.in_airlock and run.airlock_entry or nil, 560)
+		return plates.find_cluster(hero, run.arrow or team_c, 4800, avoid_p, avoid_r)
 	end
 	local anchor = (ready[1] and ready[1].pos) or team_c or Entity.GetAbsOrigin(hero)
 	local npc = nearest_npc(hero, function(name, n)
@@ -8248,8 +8632,8 @@ local function plate_spots(hero, airlock)
 	end
 	if #paired >= 2 then return paired end
 	if #front > 0 then return front end
-	-- Last resort: free-standing 2x2 / 4-pad cluster near allies or arrow (away from entrance arch)
-	local cl = plates.find_cluster(hero, run.arrow or team_c or c, 4800, entry, 560)
+	-- Last resort: free-standing 2x2 / 4-pad cluster near allies or arrow (away from entrance arch / stage start)
+	local cl = plates.find_cluster(hero, run.arrow or team_c or c, 4800, avoid_p, avoid_r)
 	if #cl >= 2 then return cl end
 	return both
 end
@@ -8348,8 +8732,8 @@ local function stand_on_plate(hero, max_anchor, max_radius)
 			if pd > 420 and NPC.HasModifier(pe.unit, PLATE) then far_ready_ally = true end
 			if pd > 500 then far_allies = far_allies + 1 end
 		end
-		local on_old_spot = plates.is_old_point(pos, 320)
-			or ((not run.in_airlock) and run.stage_start_pos ~= nil and (pos - run.stage_start_pos):Length2D() < 360)
+		local on_old_spot = plates.is_old_point(pos, (not run.in_airlock and not backstage_open()) and 520 or 320)
+			or ((not run.in_airlock and not backstage_open()) and run.stage_start_pos ~= nil and (pos - run.stage_start_pos):Length2D() < 560)
 			or (run.in_airlock and entry ~= nil and (pos - entry):Length2D() < 260)
 		local stale_plate = false
 		if not run.in_airlock then
@@ -8468,6 +8852,13 @@ local function stand_on_plate(hero, max_anchor, max_radius)
 	end
 	local airlock = find_airlock(hero)
 	if airlock and not in_bounds(Entity.GetAbsOrigin(airlock)) then airlock = nil end
+	-- Outside backstage before the exit opens (e.g. penultimate wave 4-button start):
+	-- NEVER pick the entrance airlock behind us near run.stage_start_pos!
+	if airlock and not run.in_airlock and not backstage_open() and run.stage_start_pos then
+		if (Entity.GetAbsOrigin(airlock) - run.stage_start_pos):Length2D() < 1100 then
+			airlock = nil
+		end
+	end
 	-- Calm idle while waiting in backstage after checking candidate plates (wake up immediately if any ally gets ready!)
 	if run.plate_settled and run.in_airlock and not max_anchor then
 		if #ready > 0 or t >= (run.plate_recheck or 0) then
@@ -8511,8 +8902,12 @@ local function stand_on_plate(hero, max_anchor, max_radius)
 		end
 		-- Enforce max_anchor/max_radius, same Z-plane, skip retired previous-room pads behind fences, and verify walkable path
 		local bounded, fallback_bounded = {}, {}
+		local skip_entry_r = (not run.in_airlock and not backstage_open()) and 560 or 220
 		for _, sp in ipairs(spots) do
-			if in_bounds(sp) and math.abs((sp.z or pos.z) - pos.z) <= 180 and not plates.is_old_point(sp, 220) then
+			local near_start = (not run.in_airlock and not backstage_open() and run.stage_start_pos ~= nil)
+				and (sp - run.stage_start_pos):Length2D() < 560
+			if in_bounds(sp) and math.abs((sp.z or pos.z) - pos.z) <= 180
+				and not plates.is_old_point(sp, skip_entry_r) and not near_start then
 				local sd = (sp - pos):Length2D()
 				local max_out = (wants("StandOnPressurePlate") or #fight.enemies(hero, pos, 2000) == 0) and 3800 or 1600
 				local far_outside = (not run.in_airlock) and (not ready[1]) and sd > max_out
@@ -8623,7 +9018,9 @@ local function stand_on_plate(hero, max_anchor, max_radius)
 				run.plate_spot = free_spots[1]
 			end
 			run.plate_lock_until = t + 2.2
-		elseif ready[1] and in_bounds(ready[1].pos) then
+		elseif ready[1] and in_bounds(ready[1].pos)
+			and not plates.is_old_point(ready[1].pos, skip_entry_r)
+			and not ((not run.in_airlock and not backstage_open() and run.stage_start_pos ~= nil) and (ready[1].pos - run.stage_start_pos):Length2D() < 560) then
 			-- Ring search around ready ally, strictly skipping any angle occupied by an ally
 			local rp = ready[1].pos
 			local chosen
@@ -8641,6 +9038,8 @@ local function stand_on_plate(hero, max_anchor, max_radius)
 			end
 			if chosen then run.plate_spot = chosen end
 		elseif team_c and in_bounds(team_c) and (team_c - pos):Length2D() > 300
+			and not plates.is_old_point(team_c, skip_entry_r)
+			and not ((not run.in_airlock and not backstage_open() and run.stage_start_pos ~= nil) and (team_c - run.stage_start_pos):Length2D() < 560)
 			and (not entry or (team_c - entry):Length2D() > (pos - entry):Length2D() + 120) then
 			run.plate_spot = team_c
 		elseif airlock and (run.plate_try or 0) < 4 then
@@ -10278,11 +10677,18 @@ function fight_step(hero, units, on_the_move, no_attack, opts)
 	ctx.caster = is_caster
 	ctx.kiting = opts.kiting == true or on_the_move == true
 	ctx.max_cast_point = opts.max_cp
-	-- Largo swaps to songs while the Rhapsody is up; everything else waits for normal mode
-	local largo_state
+	-- Largo swaps to songs while the Rhapsody is up; basic skills hold their full cast point so movement never cancels them!
+	local largo_state, largo_cp
 	if hero_key(hero):lower():find("largo", 1, true) ~= nil and fight.largo_step then
-		largo_state = fight.largo_step(hero, ctx)
-		if largo_state == "song" then run.next_order = now() + 0.08 return true end
+		largo_state, largo_cp = fight.largo_step(hero, ctx)
+		if largo_state == "basic" then
+			run.next_order = now() + math.max(0.28, (largo_cp or 0.25) + 0.14)
+			run.last_move = nil
+			return true
+		elseif largo_state == "song" then
+			run.next_order = now() + 0.06
+			return true
+		end
 	end
 	local largo_in_song = (largo_state == "songmode")
 	if ui.items:Get() then
@@ -10308,8 +10714,8 @@ function fight_step(hero, units, on_the_move, no_attack, opts)
 	if not largo_in_song then
 	for _, ab in ipairs(fight.hero_spells(hero)) do
 		if fight.cast_spell(ab, ctx) then
-			local cp = Ability.GetCastPoint(ab, true) or 0
-			local flags = Ability.GetBehavior(ab, true) or 0
+			local cp = Ability.GetCastPoint(ab, false) or Ability.GetCastPoint(ab, true) or 0
+			local flags = Ability.GetBehavior(ab, false) or Ability.GetBehavior(ab, true) or 0
 			local instant_nt = cp <= 0.03 and has_flag(flags, NO_TARGET)
 			log("cast", Ability.GetName(ab), "units", #units, opts.kiting and "(kite)" or "")
 			if instant_nt and (on_the_move or opts.kiting) then
@@ -10389,9 +10795,9 @@ local function dodge_cast(hero)
 
 	-- 2) Instant no-turn spells + saves / zero-delay self-buffs never break the dodge
 	for _, ab in ipairs(fight.hero_spells(hero)) do
-		local flags = Ability.GetBehavior(ab, true) or 0
+		local flags = Ability.GetBehavior(ab, false) or Ability.GetBehavior(ab, true) or 0
 		local info = fight.spell_info(ab)
-		local cp = Ability.GetCastPoint(ab, true) or 0
+		local cp = Ability.GetCastPoint(ab, false) or Ability.GetCastPoint(ab, true) or 0
 		local no_turn = has_flag(flags, NO_TARGET) and (has_flag(flags, IMMEDIATE) or cp <= 0.05)
 		local self_quick = info and (info.kind == "save" or info.kind == "self") and cp <= 0.22
 		if info and ((no_turn and (info.kind == "around" or info.kind == "buff" or info.kind == "toggle")) or self_quick) then
@@ -10628,9 +11034,17 @@ local function outpost_done(npc)
 		return true
 	end
 	if run.obj_done and run.obj_done[npc] then return true end
+	local st_e = Enum.ModifierState
+	if (st_e and st_e.MODIFIER_STATE_UNSELECTABLE and NPC.HasState(npc, st_e.MODIFIER_STATE_UNSELECTABLE))
+		or (st_e and st_e.MODIFIER_STATE_OUT_OF_GAME and NPC.HasState(npc, st_e.MODIFIER_STATE_OUT_OF_GAME)) then
+		run.obj_done = run.obj_done or {}
+		run.obj_done[npc] = true
+		return true
+	end
 	for _, m in ipairs(NPC.GetModifiers(npc) or {}) do
 		local mn = (Modifier.GetName(m) or ""):lower()
-		if mn:find("complete", 1, true) or mn:find("captured", 1, true) or mn:find("finished", 1, true) then
+		if mn:find("complete", 1, true) or mn:find("captured", 1, true) or mn:find("finished", 1, true)
+			or mn:find("activated", 1, true) or mn:find("claimed", 1, true) or mn:find("disabled", 1, true) then
 			run.obj_done = run.obj_done or {}
 			run.obj_done[npc] = true
 			return true
@@ -11010,10 +11424,25 @@ local function optional_step(hero)
 		end
 	end
 	if #outposts > 0 then
-		-- mid-channel: ANY order would break it! (loose check: IsChannellingAbility can miss the mode's pseudo-channel)
+		-- mid-channel: ANY order would break it! Track channeling so when it finishes we immediately resume acting (zero 5-10s AFK!)
 		if __hero_channel_like(hero) then
+			if run.channel_wait then
+				run.channel_wait.was_chan = true
+				run.channel_wait.chan_start = run.channel_wait.chan_start or now()
+			end
 			set_task("optional", "channel")
 			return true
+		end
+		if run.channel_wait and run.channel_wait.was_chan and run.channel_wait.npc then
+			local cw_prev = run.channel_wait
+			local chan_dur = now() - (cw_prev.chan_start or now())
+			run.channel_wait = nil
+			if __reset_pchan then __reset_pchan() end
+			-- If we channeled cleanly for >= 2.2s and weren't stunned, mark this outpost done right away!
+			if chan_dur >= 2.2 and not NPC.IsStunned(hero) then
+				run.obj_done = run.obj_done or {}
+				run.obj_done[cw_prev.npc] = true
+			end
 		end
 		local spell = NPC.GetAbility(hero, "ability_dark_carnival_channel_outpost")
 			or NPC.GetAbility(hero, "ability_capture")
@@ -11583,7 +12012,7 @@ function side.reset_fx()
 	side.hazards, side.rewards, side.pads, side.projs, side.seen_fx = {}, {}, {}, {}, {}
 	side.pick_ents, side.prop_ents, side.next_ent_scan = {}, {}, 0
 	side.cannon_ready_since, side.rope_still_since, side.rope_last_pos, side.mbox_ready_since = nil, nil, nil, nil
-	side.cannon_open, side.cannon_mounted, side.cannon_done = false, false, false
+	side.cannon_open, side.cannon_mounted, side.cannon_done, side.globe_done = false, false, false, false
 	side.cannon_was_ready, side.cannon_ready_pos, side.cannon_ready_last_t, side.cannon_prev_pos = false, nil, nil, nil
 	side.cannon_click_t, side.cannon_try, side.cannon_tgt = 0, 0, nil
 	side.live_enc = nil
@@ -12799,6 +13228,8 @@ local function rolling_globe(hero)
 		g.prev_pos, g.prev_t = nil, 0
 		g.vel_x, g.vel_y, g.wind_x, g.wind_y = 0, 0, 0, 0
 		g.cmd_dx, g.cmd_dy, g.cmd_t, g.logged = 0, 0, 0, false
+		g.open, g.mounted_ever, g.was_ready, g.ready_pos, g.ready_last_t, g.prev_scan_pos = false, false, false, nil, nil, nil
+		g.bad_mounts, g.mount_id, g.mount_since = {}, nil, nil
 	end
 
 	local pos = Entity.GetAbsOrigin(hero)
@@ -12811,7 +13242,51 @@ local function rolling_globe(hero)
 		or hmods:find("balance", 1, true) ~= nil or hmods:find("ride", 1, true) ~= nil
 		or hmods:find("mount", 1, true) ~= nil or hmods:find("vehicle", 1, true) ~= nil
 
-	-- Pre-start: check if there is a FREE striped rolling globe/ball unit to get onto (skip occupied & unresponsive ones!)
+	-- 1) Round is OVER: hand straight back to stage_step so hero leaves through the open exit (never back to buttons!)
+	if backstage_open() and not has_mount_mod then
+		side.globe_done = true
+		return false
+	end
+
+	if has_mount_mod then
+		g.open = true
+		g.mounted_ever = true
+	end
+
+	-- Detect allies already mounted/on platform, start-button ready state, and curtain open / ejection past curtain
+	local ally_mounted_pos, ally_on_plate = nil, 0
+	for _, pe in ipairs(peers) do
+		local am = side.all_mods_str(pe.unit)
+		if am:find("globe", 1, true) or am:find("rolling", 1, true) or am:find("mount", 1, true) or am:find("vehicle", 1, true) then
+			ally_mounted_pos = ally_mounted_pos or pe.pos
+		elseif NPC.HasModifier(pe.unit, PLATE) then
+			ally_on_plate = ally_on_plate + 1
+		end
+	end
+	local has_plate = NPC.HasModifier(hero, PLATE)
+	if has_plate and not g.open then
+		local stale_tp = run.stage_start_pos and (pos - run.stage_start_pos):Length2D() < 260
+			and (t - (run.stage_start_at or 0)) < 2.5
+		if not stale_tp then
+			g.was_ready = true
+			g.ready_pos = pos
+			g.ready_last_t = t
+		end
+	end
+	local jumped_out = g.prev_scan_pos and (pos - g.prev_scan_pos):Length2D() > 160
+	g.prev_scan_pos = pos
+	local live = (side.live_enc or "") == enc
+	if not g.open then
+		if live or #rewards > 0 or ally_mounted_pos ~= nil or jumped_out or g.mounted_ever
+			or (g.was_ready and not has_plate and g.ready_pos
+				and (pos - g.ready_pos):Length2D() <= 110
+				and g.ready_last_t and (t - g.ready_last_t) <= 2.5) then
+			g.open = true
+			log("globe: round/curtain open -> mounting globe")
+		end
+	end
+
+	-- Pre-start / mount: check if there is a FREE striped rolling globe/ball unit to get onto (skip occupied & unresponsive ones!)
 	if not has_mount_mod then
 		g.bad_mounts = g.bad_mounts or {}
 		local mount = nearest_npc(hero, function(name, n)
@@ -12838,6 +13313,9 @@ local function rolling_globe(hero)
 			local mid = Entity.GetIndex(mount)
 			local mo = Entity.GetAbsOrigin(mount)
 			local dm = (mo - pos):Length2D()
+			if not g.open and ally_on_plate == 0 and not has_plate and plates.path_ok(pos, mo) then
+				g.open = true
+			end
 			-- If already standing right on top of our own ball (<= 55u) and rewards/hazards exist, treat as mounted!
 			if not (dm <= 55 and (#rewards > 0 or #hazards > 0)) then
 				set_task("sideshow", "globe: getting on")
@@ -12853,10 +13331,19 @@ local function rolling_globe(hero)
 						log("globe: skipping unresponsive mount", mid)
 						return true
 					end
-					-- Alternate right-click (ATTACK_TARGET, skip_clip) and step onto center in case mount triggers by proximity
+					-- Alternate right-click (ATTACK_TARGET / MOVE_TO_TARGET, skip_clip) and step onto center
 					if t >= (g.mount_flip or 0) then
-						g.mount_flip = t + 0.75
-						order(ORDER.DOTA_UNIT_ORDER_ATTACK_TARGET, mount, nil, nil, true)
+						g.mount_flip = t + 0.70
+						g.mount_try = (g.mount_try or 0) + 1
+						local mm = (g.mount_try - 1) % 3
+						run.last_move = nil
+						if mm == 0 then
+							order(ORDER.DOTA_UNIT_ORDER_ATTACK_TARGET, mount, nil, nil, true)
+						elseif mm == 1 then
+							order(ORDER.DOTA_UNIT_ORDER_MOVE_TO_TARGET, mount, nil, nil, true)
+						else
+							move_to(mo, false)
+						end
 					else
 						move_to(mo, false)
 					end
@@ -12864,40 +13351,30 @@ local function rolling_globe(hero)
 				return true
 			end
 			has_mount_mod = true
+			g.open = true
+			g.mounted_ever = true
+		elseif not g.open then
+			-- Pre-open phase ONLY (curtain still closed): step onto a FREE start button (NEVER back to backstage airlock!)
+			if side.sready and side.sready.step(hero, "globe", nil, {globe = true, rect_ok = true, quad_ok = true}) then return true end
+			-- Buttons still ahead in fog or allies still running in: walk forward into the globe room instead of idling!
+			if side.sready and side.sready.advance_into_room and side.sready.advance_into_room(hero, "globe", {globe = true}) then return true end
+			set_task("sideshow", "globe: ready")
+			return true
 		else
-			-- Pre-open phase (no reward particle seen this encounter yet): the round cannot start
-			-- until everyone steps onto a start pad/start line. Old code only did this while
-			-- #rewards == 0 and #hazards == 0 — a single stray hazard made the bot dodge around the
-			-- entry for the whole countdown and it never reached the ball in time.
-			local live = (side.live_enc or "") == (run.encounter or "")
-			if not live then
-				-- The waiting teammates are the best "start pad" signal there is: head to their centroid first.
-				-- (The old code let the start-button brain extrapolate pads across the map — the log shows the
-				-- bot wandering from the arena center 8990 to 6752 to 5696 for the whole countdown.)
-				local _, rpeers, speerss
-				if side.sready and side.sready.update_peers then
-					_, rpeers, speerss = side.sready.update_peers(hero, t)
-				end
-				local group = (rpeers and #rpeers > 0) and rpeers or speerss
-				if group and #group > 0 then
-					local cx, cy = 0, 0
-					for _, pe in ipairs(group) do cx, cy = cx + pe.pos.x, cy + pe.pos.y end
-					cx, cy = cx / #group, cy / #group
-					local tgt = Vector(cx, cy, pos.z)
-					if (tgt - pos):Length2D() > 250 then
-						set_task("sideshow", "globe: to the start line")
-						walk_to(tgt)
-						return true
-					end
-				end
-				-- On the start line (or solo): fine-grained pad picking / press-and-hold for the balls.
-				if side.sready and side.sready.step(hero, "globe", nil, {rect_ok = true}) then return true end
-				if side.sready and side.sready.has_ready_mod(hero) then
-					set_task("sideshow", "globe: ready")
+			-- Curtain already open / round live / ejected past curtain (no free mount NPC visible yet):
+			-- NEVER go back to start buttons! Walk onto the globe platform toward mounted allies / arena!
+			if ally_mounted_pos and (ally_mounted_pos - pos):Length2D() > 260 then
+				set_task("sideshow", "globe: to platform")
+				walk_to(ally_mounted_pos, false)
+				return true
+			end
+			if not live and #rewards == 0 and #hazards == 0 then
+				local fwd = hint_spot(hero) or exit_spot(hero, true) or spot.arena_center(hero, pos)
+				if fwd and (fwd - pos):Length2D() > 260 then
+					set_task("sideshow", "globe: to platform")
+					walk_to(fwd, false)
 					return true
 				end
-				set_task("sideshow", "globe: ready")
-				return true
 			end
 			-- Round is live: rewards/hazards drive the gameplay below.
 		end
@@ -13237,8 +13714,22 @@ run.sready_reset = sready.reset
 function sready.has_ready_mod(unit, opts)
 	if not (unit and Entity.IsAlive(unit)) then return false end
 	if opts and opts.rope then
-		-- Tight-rope start pads grant ROPE_READY; ignore stale airlock pressure-plate standing modifiers!
-		return NPC.HasModifier(unit, ROPE_READY) or NPC.HasModifier(unit, ROPE_WALKING)
+		-- Tight-rope start pads grant ROPE_READY (or PLATE on the launch pad before curtain opens);
+		-- ALWAYS ignore stale backstage airlock PLATE and NEVER treat buttons as ready once curtain_open is true!
+		if NPC.HasModifier(unit, ROPE_READY) or NPC.HasModifier(unit, ROPE_WALKING) then return true end
+		if rope.curtain_open then return false end
+		if NPC.HasModifier(unit, PLATE) then
+			local upos = Entity.GetAbsOrigin(unit)
+			if not upos then return false end
+			if plates.is_old_point(upos, 520) then return false end
+			local start_is_old = run.stage_start_pos and (
+				plates.is_old_point(run.stage_start_pos, 650)
+				or (now() - (run.stage_start_at or 0)) < 2.5
+			)
+			if start_is_old and (upos - run.stage_start_pos):Length2D() < 560 then return false end
+			return true
+		end
+		return false
 	end
 	if opts and opts.mystery then
 		-- Mystery Box start buttons grant mystery_box_silence alongside pressure_plate_standing;
@@ -13272,6 +13763,19 @@ function sready.has_ready_mod(unit, opts)
 			and (now() - (run.stage_start_at or 0)) < 2.5
 		if stale_tp then return false end
 	end
+	if opts and opts.globe then
+		-- Mounted on a globe = ready; ignore stale airlock PLATE right after teleport,
+		-- and once the globe curtain/round is open, start buttons are NEVER valid ready states!
+		local gm = side.all_mods_str(unit)
+		if gm:find("globe", 1, true) or gm:find("rolling", 1, true) or gm:find("mount", 1, true) or gm:find("vehicle", 1, true) then
+			return true
+		end
+		if side.globe and side.globe.open then return false end
+		local upos = Entity.GetAbsOrigin(unit)
+		local stale_tp = run.stage_start_pos and upos and (upos - run.stage_start_pos):Length2D() < 260
+			and (now() - (run.stage_start_at or 0)) < 2.5
+		if stale_tp then return false end
+	end
 	if opts and opts.brawl then
 		-- Ignore a stale airlock pressure_plate_standing carried across the teleport for the first 2.5s
 		local upos = Entity.GetAbsOrigin(unit)
@@ -13279,9 +13783,9 @@ function sready.has_ready_mod(unit, opts)
 			and (now() - (run.stage_start_at or 0)) < 2.5
 		if stale_tp then return false end
 	end
-	if not run.in_airlock and wants("StandOnPressurePlate") and unit == Heroes.GetLocal() then
+	if not run.in_airlock and not backstage_open() and not (opts and opts.rope) then
 		local upos = Entity.GetAbsOrigin(unit)
-		if upos and (plates.is_old_point(upos, 320) or (run.stage_start_pos and (upos - run.stage_start_pos):Length2D() < 360)) then
+		if upos and (plates.is_old_point(upos, 520) or (run.stage_start_pos and (upos - run.stage_start_pos):Length2D() < 560)) then
 			return false
 		end
 	end
@@ -13383,18 +13887,21 @@ function sready.push_pt(out, pt, prio, npc, click, min_sep)
 	if not pt then return end
 	if not GridNav.IsTraversable(pt) then return end
 	local vis = plates.point_visible(pt) ~= false
-	-- Reject retired backstage start plates behind walls / closed curtains (much wider radius when fogged!)
-	if plates.is_old_point(pt, vis and 420 or 820) then return end
+	-- Reject retired backstage start plates behind walls / closed curtains AND entrance buttons near stage_start_pos!
+	local old_r = sready.exclude_start and (vis and 560 or 900) or (vis and 420 or 820)
+	if plates.is_old_point(pt, old_r) then return end
+	if sready.exclude_start and run.stage_start_pos and (pt - run.stage_start_pos):Length2D() < 560 then return end
 	local rpos = sready.ref_pos
 	if rpos then
-		local max_dz = sready.max_dz or 260
+		local max_dz = sready.max_dz or 520
 		if math.abs((pt.z or rpos.z) - rpos.z) > max_dz then return end
 		local d = (pt - rpos):Length2D()
 		if d > 130 then
 			local ok_p, plen = plates.near_path_ok(rpos, pt, 105)
 			if not ok_p then return end
-			-- Huge detour ratio (>2.6x + 650u) means looping through a distant wall gap into an adjacent room
-			if plen > d * 2.6 + 650 then return end
+			-- Allow real U/Z corridor detours to visible room buttons while blocking loops into unrelated rooms
+			local max_plen = vis and (d * 4.5 + 1600) or (d * 3.0 + 900)
+			if plen > max_plen then return end
 		end
 		-- Strongly penalize fogged buttons (usually old/next backstage behind a closed curtain)
 		if not vis then
@@ -13502,14 +14009,32 @@ function sready.add_line_extrapolation(out, group, peers, prio)
 		local p = Vector(a.x + dx * k, a.y + dy * k, z)
 		if not sready.occupied(peers, p, 80) then sready.push_pt(out, p, prio + math.abs(k) * 0.1, nil, false, 75) end
 	end
+	-- Also project 2x2 square perpendicular corners (both adjacent & diagonal pairs when ready_peers == 2!)
+	if best_d >= 95 and best_d <= 440 then
+		local px, py = -dy, dx
+		for _, pt in ipairs({
+			Vector(a.x + px, a.y + py, z),
+			Vector(a.x - px, a.y - py, z),
+			Vector(b.x + px, b.y + py, z),
+			Vector(b.x - px, b.y - py, z),
+			Vector((a.x + b.x) * 0.5 + px * 0.5, (a.y + b.y) * 0.5 + py * 0.5, z),
+			Vector((a.x + b.x) * 0.5 - px * 0.5, (a.y + b.y) * 0.5 - py * 0.5, z),
+		}) do
+			if not sready.occupied(peers, pt, 80) then
+				sready.push_pt(out, pt, prio + 0.08, nil, false, 75)
+			end
+		end
+	end
 end
 
 function sready.gather(hero, pos, anchor, opts)
 	local t = now()
 	local want_cannon = opts and opts.cannon
 	sready.ref_pos = pos
-	-- Cannonball launchers sit on a raised 2-tier wooden hill (dz ~ 256u) above the entry arch!
-	sready.max_dz = want_cannon and 460 or 260
+	local rope_from_old = (opts and opts.rope) and run.stage_start_pos ~= nil and plates.is_old_point(run.stage_start_pos, 650)
+	sready.exclude_start = (not run.in_airlock) and (not backstage_open()) and (not (opts and opts.rope) or rope_from_old)
+	-- Allow multi-tier ramps/staircases out of backstage (GridNav near_path_ok already validates reachability!)
+	sready.max_dz = 520
 	local peers, ready_peers, still_peers = sready.update_peers(hero, t, opts)
 	local strict = opts and opts.strict
 	local out = {}
@@ -13576,7 +14101,7 @@ function sready.gather(hero, pos, anchor, opts)
 	for _, e in ipairs(all_props) do
 		if Entities.Contains(e) then
 			local o = Entity.GetAbsOrigin(e)
-			if (o - pos):Length2D() < 3600 then
+			if (o - pos):Length2D() < 4600 then
 				local m = sready.prop_model(e)
 				props[#props + 1] = {pos = o, model = m}
 				local is_cannon_prop = want_cannon and m ~= nil
@@ -13652,13 +14177,15 @@ function sready.gather(hero, pos, anchor, opts)
 	end
 
 	-- Proactive 4-button identical-model walkable quad detector (finds 4-corner star buttons & 2x2 start pads on second 1!)
-	-- Runs for brawl, explicit quad_ok, or StandOnPressurePlate — requires all 4 props to be walkable (excludes pillars/walls).
+	-- Runs for brawl, explicit quad_ok, or StandOnPressurePlate — checks same-Z among the 4 pads (not hero's doorway Z!).
 	if (opts and (opts.brawl or opts.quad_ok)) or wants("StandOnPressurePlate") then
 		local by_m = {}
-		local q_max_d = (opts and opts.brawl) and 2800 or 3600
+		local q_max_d = (opts and opts.brawl) and 3200 or 4400
+		local q_old_r = sready.exclude_start and 560 or 420
 		for _, pr in ipairs(props) do
-			if pr.model and math.abs(pr.pos.z - pos.z) <= 90 and (pr.pos - pos):Length2D() <= q_max_d
-				and GridNav.IsTraversable(pr.pos) and not plates.is_old_point(pr.pos, 420) then
+			if pr.model and math.abs(pr.pos.z - pos.z) <= 520 and (pr.pos - pos):Length2D() <= q_max_d
+				and GridNav.IsTraversable(pr.pos) and not plates.is_old_point(pr.pos, q_old_r)
+				and not (sready.exclude_start and run.stage_start_pos and (pr.pos - run.stage_start_pos):Length2D() < 560) then
 				local g = by_m[pr.model]
 				if not g then g = {}; by_m[pr.model] = g end
 				g[#g + 1] = pr.pos
@@ -13671,12 +14198,15 @@ function sready.gather(hero, pos, anchor, opts)
 				local cx = (g[1].x + g[2].x + g[3].x + g[4].x) * 0.25
 				local cy = (g[1].y + g[2].y + g[3].y + g[4].y) * 0.25
 				local rmin, rmax = math.huge, 0
+				local zmin, zmax = math.huge, -math.huge
 				for _, p4 in ipairs(g) do
 					local rd = math.sqrt((p4.x - cx) ^ 2 + (p4.y - cy) ^ 2)
 					if rd < rmin then rmin = rd end
 					if rd > rmax then rmax = rd end
+					if p4.z < zmin then zmin = p4.z end
+					if p4.z > zmax then zmax = p4.z end
 				end
-				if rmin >= min_r and rmax <= 1550 and rmax <= rmin * 1.24 then
+				if (zmax - zmin) <= 65 and rmin >= min_r and rmax <= 1550 and rmax <= rmin * 1.24 then
 					local min_edge = math.huge
 					for a = 1, 4 do
 						for b = a + 1, 4 do
@@ -13752,9 +14282,10 @@ function sready.gather(hero, pos, anchor, opts)
 		sready.add_line_extrapolation(out, ref_group, peers, line_prio)
 	end
 
-	-- 2b) Standalone 2x2 / 4-pad C_DynamicProp button cluster near ready allies or grouped team
+	-- 2b) Standalone 2x2 / 4-pad C_DynamicProp button cluster near ready allies or grouped team (skipping old entrance!)
 	local _, _, team_c = plates.ally_info(hero)
-	local cluster = plates.find_cluster(hero, (ready_peers[1] and ready_peers[1].pos) or anchor or team_c, 4200)
+	local cl_avoid = sready.exclude_start and run.stage_start_pos or nil
+	local cluster = plates.find_cluster(hero, (ready_peers[1] and ready_peers[1].pos) or anchor or team_c, 4600, cl_avoid, cl_avoid and 680 or nil)
 	if #cluster >= 3 then
 		local base_p = (#ready_peers > 0) and 2.3 or (team_c and 3.1 or 3.8)
 		for ci, pt in ipairs(cluster) do
@@ -13983,12 +14514,15 @@ function sready.step(hero, label, anchor, opts)
 
 	-- Fast path when a genuine destination airlock plate circle exists right here
 	-- (skip the old entrance airlock behind us if teammates or ready peers are elsewhere!)
-	if not (opts and opts.rope) and not (opts and opts.cannon) and not (opts and opts.brawl) then
+	if not (opts and opts.rope) and not (opts and opts.cannon) and not (opts and opts.brawl) and not (opts and opts.globe) then
 		local _, rpeers, team_c = plates.ally_info(hero)
 		local airlock = find_airlock(hero)
 		if airlock and (not (opts and opts.strict) or wants("StandOnPressurePlate") or #rpeers > 0) then
 			local ao = Entity.GetAbsOrigin(airlock)
-			local is_old_spawn = (not run.in_airlock) and run.safe and (ao - run.safe):Length2D() < 800
+			local is_old_spawn = (not run.in_airlock) and (
+				(run.safe and (ao - run.safe):Length2D() < 1100)
+				or (run.stage_start_pos and (ao - run.stage_start_pos):Length2D() < 1100)
+			)
 			local peer_elsewhere = (rpeers[1] and (rpeers[1].pos - ao):Length2D() > 550)
 				or (team_c and (team_c - ao):Length2D() > 750)
 			if (ao - pos):Length2D() < 1600 and not is_old_spawn and not peer_elsewhere then
@@ -14010,8 +14544,8 @@ function sready.step(hero, label, anchor, opts)
 				talk_to(cur.npc)
 			end
 		end
-		local hit_wall = d > 95 and stalled(pos, cur.pos, 2.6)
-		local hold_lim = (opts and opts.brawl and cur.prio <= 2.85) and 4.2 or 1.7
+		local hit_wall = d > 95 and stalled(pos, cur.pos, 2.2)
+		local hold_lim = (opts and opts.brawl and cur.prio <= 2.85) and 3.6 or 0.95
 		local expired = (taken and (d > 85 or (sready.arrived and t - sready.arrived > 0.55)))
 			or (sready.arrived and t - sready.arrived > hold_lim)
 			or hit_wall
@@ -14066,10 +14600,82 @@ function sready.step(hero, label, anchor, opts)
 	return true
 end
 
+-- Universal room-entry fallback for minigames: when start buttons aren't visible/found yet (still at the backstage
+-- doorway, buttons in fog, or teammates still running ahead), walk forward into the minigame room instead of idling!
+function sready.advance_into_room(hero, label, opts)
+	local pos = Entity.GetAbsOrigin(hero)
+	local t = now()
+	local peers, ready_peers, still_peers = sready.update_peers(hero, t, opts)
+	local rope_from_old = (opts and opts.rope) and run.stage_start_pos ~= nil and plates.is_old_point(run.stage_start_pos, 650)
+	local start_p = (not run.in_airlock and not backstage_open() and (not (opts and opts.rope) or rope_from_old)) and run.stage_start_pos or nil
+	local my_from_start = start_p and (pos - start_p):Length2D() or 0
+	local function is_old(pt)
+		if not pt then return true end
+		if start_p and (pt - start_p):Length2D() < 560 then return true end
+		if plates.is_old_point and plates.is_old_point(pt, start_p and 520 or 320) then return true end
+		return false
+	end
+	local dest = nil
+	-- 1) Ready teammates first (even if their exact neighbor pad is still hidden in fog)
+	if #ready_peers > 0 then
+		local sx, sy, sz, cnt = 0, 0, 0, 0
+		for _, rp in ipairs(ready_peers) do
+			if not is_old(rp.pos) then
+				sx, sy, sz, cnt = sx + rp.pos.x, sy + rp.pos.y, sz + rp.pos.z, cnt + 1
+			end
+		end
+		if cnt > 0 then
+			local c = Vector(sx / cnt, sy / cnt, sz / cnt)
+			if (c - pos):Length2D() > 220 then dest = c end
+		end
+	end
+	-- 2) Furthest teammate who already ran ahead into the minigame room
+	if not dest and #peers > 0 then
+		local best_p, best_score = nil, -1
+		for _, pe in ipairs(peers) do
+			if not is_old(pe.pos) then
+				local d_me = (pe.pos - pos):Length2D()
+				local d_st = start_p and (pe.pos - start_p):Length2D() or d_me
+				local ahead = (not start_p and d_me > 260) or (start_p and d_st > my_from_start + 200 and d_me > 220)
+				if ahead and d_me < 4800 and plates.near_path_ok(pos, pe.pos, 160) then
+					if d_st > best_score then best_p, best_score = pe.pos, d_st end
+				end
+			end
+		end
+		if best_p then dest = best_p end
+	end
+	-- 3) Mode landmark (e.g. rope.logic), map hint/arrow, or arena center ahead of entrance
+	if not dest then
+		local cands = {
+			opts and opts.fallback_pos,
+			hint_spot(hero),
+			run.arrow,
+			spot.arena_center and spot.arena_center(hero, pos),
+		}
+		for _, cand in ipairs(cands) do
+			if cand and not is_old(cand) and (cand - pos):Length2D() > 260 and plates.near_path_ok(pos, cand, 160) then
+				dest = cand
+				break
+			end
+		end
+	end
+	if dest then
+		set_task("sideshow", label .. ": into room")
+		walk_to(dest, false)
+		return true
+	end
+	-- 4) Last resort when standing right at the entrance doorway with fog ahead: explore corridor away from entry
+	if start_p and my_from_start < 650 and plates.explore_corridor and plates.explore_corridor(hero) then
+		set_task("sideshow", label .. ": into room")
+		return true
+	end
+	return false
+end
+
 -- Before the start: stand on a start pad until the mode says we're ready. Uses learned offset first,
 -- then ready teammates / row extrapolation / nearby props so we never stall on the first run.
-local function rope_setup(hero, pos)
-	if NPC.HasModifier(hero, ROPE_READY) then
+local function rope_setup(hero, pos, is_ready)
+	if is_ready or NPC.HasModifier(hero, ROPE_READY) then
 		if rope.logic and not rope_pad_offset then
 			rope_pad_offset = pos - rope.logic
 		end
@@ -14079,12 +14685,6 @@ local function rope_setup(hero, pos)
 		end
 		set_task("sideshow", "balance act: ready")
 		return true
-	end
-	if rope.logic == nil then
-		local npc = nearest_npc(hero, function(name) return name == "npc_dota_dark_carnival_tight_rope" end)
-		rope.logic = npc and Entity.GetAbsOrigin(npc) or false
-		log("rope logic unit", rope.logic and string.format("%.0f,%.0f", rope.logic.x, rope.logic.y) or "not found",
-			"hero at", string.format("%.0f,%.0f", pos.x, pos.y))
 	end
 	if not rope.surveyed and ui.debug:Get() then
 		rope.surveyed = true
@@ -14103,7 +14703,8 @@ local function rope_setup(hero, pos)
 		end
 	end
 	local anchor = rope.logic and (rope_pad_offset and rope.logic + rope_pad_offset or rope.logic) or nil
-	if sready.step(hero, "balance act", anchor, {rope = true}) then return true end
+	if sready.step(hero, "balance act", anchor, {rope = true, quad_ok = true}) then return true end
+	if sready.advance_into_room(hero, "balance act", {rope = true, fallback_pos = anchor}) then return true end
 	set_task("sideshow", "balance act")
 	return true
 end
@@ -14115,9 +14716,25 @@ local function tight_rope(hero)
 		rope.axis, rope.daggers, rope.logic, rope.surveyed, rope.start_seen = nil, {}, nil, false, nil
 		rope.exit_seen, rope.ready_logged, rope.on_since = nil, false, nil
 		rope.was_ready, rope.ready_pos, rope.ready_last_t, rope.curtain_open, rope.enter_since = false, nil, nil, false, nil
+		rope.prev_scan_pos, rope.open_logged = nil, false
 	end
 	local pos = Entity.GetAbsOrigin(hero)
+	if rope.logic == nil then
+		local npc = nearest_npc(hero, function(name) return name == "npc_dota_dark_carnival_tight_rope" end)
+		rope.logic = npc and Entity.GetAbsOrigin(npc) or false
+		log("rope logic unit", rope.logic and string.format("%.0f,%.0f", rope.logic.x, rope.logic.y) or "not found",
+			"hero at", string.format("%.0f,%.0f", pos.x, pos.y))
+	end
 	local on_rope = NPC.HasModifier(hero, ROPE_WALKING)
+	if not on_rope then
+		for _, m in ipairs(NPC.GetModifiers(hero) or {}) do
+			local mn = (Modifier.GetName(m) or ""):lower()
+			if mn:find("tight_rope", 1, true) and not mn:find("ready", 1, true) and not mn:find("wait", 1, true) then
+				on_rope = true
+				break
+			end
+		end
+	end
 	if on_rope and not rope.start_seen then
 		rope.start_seen = pos
 		rope.curtain_open = true
@@ -14125,11 +14742,18 @@ local function tight_rope(hero)
 	end
 	local jump = NPC.GetAbility(hero, "dark_carnival_tight_rope_jump")
 	local shield = NPC.GetAbility(hero, "dark_carnival_tight_rope_shield")
-	local has_rope_ab = (jump and not Ability.IsHidden(jump) and Ability.IsActivated(jump))
-		or (shield and not Ability.IsHidden(shield) and Ability.IsActivated(shield))
+	local has_rope_ab = (jump and not Ability.IsHidden(jump))
+		or (shield and not Ability.IsHidden(shield))
+	local start_is_old = run.stage_start_pos ~= nil and (
+		plates.is_old_point(run.stage_start_pos, 650)
+		or (t - (run.stage_start_at or 0)) < 2.5
+	)
+	local at_old_btn = plates.is_old_point(pos, 520)
+		or (start_is_old and (pos - run.stage_start_pos):Length2D() < 560)
 	local is_ready = NPC.HasModifier(hero, ROPE_READY)
-	-- Track when we are cleanly standing on our own green ready pad (not overlapping an ally)
-	if is_ready then
+		or (not rope.curtain_open and NPC.HasModifier(hero, PLATE) and not at_old_btn)
+	-- Track when we are cleanly standing on our own ready pad (not overlapping an ally)
+	if is_ready and not rope.curtain_open then
 		local solo_pad = true
 		local team = Entity.GetTeamNum(hero)
 		for _, a in ipairs(Heroes.GetAll()) do
@@ -14143,26 +14767,47 @@ local function tight_rope(hero)
 			rope.ready_last_t = t
 		end
 	end
+	local jumped_out = rope.prev_scan_pos ~= nil and (pos - rope.prev_scan_pos):Length2D() > 160
+	rope.prev_scan_pos = pos
+	local live_rope = (side.live_enc or "") == (run.encounter or "") and (run.encounter or "") ~= ""
 	-- Detect the moment the curtain opens so we NEVER run back to search for start buttons:
-	-- 1) ROPE_READY vanished right under our feet while standing still on our pad
-	-- 2) Any teammate already stepped onto a rope (ROPE_WALKING / ROPE_DOWN)
-	-- 3) Tightrope jump/shield ability became active, or daggers started flying
+	-- 1) Hero on rope / rope abilities visible / daggers flying / HUD live / ejected past curtain
+	-- 2) Ready modifier (ROPE_READY or PLATE) vanished right under our feet while standing still on our pad
+	-- 3) Any teammate stepped onto a rope (ROPE_WALKING / ROPE_DOWN / tight_rope mod) or pushed far past start pads
 	if not rope.curtain_open then
-		if on_rope or rope.start_seen or has_rope_ab or next(rope.daggers) ~= nil then
+		if on_rope or rope.start_seen or has_rope_ab or next(rope.daggers) ~= nil or live_rope or jumped_out then
 			rope.curtain_open = true
-			log("rope curtain open (signal)")
+			log("rope curtain open (signal)", string.format("ab=%s live=%s jmp=%s", tostring(has_rope_ab), tostring(live_rope), tostring(jumped_out)))
 		elseif rope.was_ready and not is_ready and rope.ready_pos
-			and (pos - rope.ready_pos):Length2D() <= 95 and rope.ready_last_t and (t - rope.ready_last_t) <= 2.0 then
+			and (pos - rope.ready_pos):Length2D() <= 120 and rope.ready_last_t and (t - rope.ready_last_t) <= 2.5 then
 			rope.curtain_open = true
 			log("rope curtain open (ready dropped on pad)")
 		else
 			local team = Entity.GetTeamNum(hero)
 			for _, a in ipairs(Heroes.GetAll()) do
 				if a and a ~= hero and Entity.IsAlive(a) and Entity.GetTeamNum(a) == team and not NPC.IsIllusion(a) then
-					if NPC.HasModifier(a, ROPE_WALKING) or NPC.HasModifier(a, ROPE_DOWN[1]) or NPC.HasModifier(a, ROPE_DOWN[2]) then
+					local am_rope = NPC.HasModifier(a, ROPE_WALKING) or NPC.HasModifier(a, ROPE_DOWN[1]) or NPC.HasModifier(a, ROPE_DOWN[2])
+					if not am_rope then
+						for _, m in ipairs(NPC.GetModifiers(a) or {}) do
+							local mn = (Modifier.GetName(m) or ""):lower()
+							if mn:find("tight_rope", 1, true) and not mn:find("ready", 1, true) and not mn:find("wait", 1, true) then
+								am_rope = true; break
+							end
+						end
+					end
+					if am_rope then
 						rope.curtain_open = true
 						log("rope curtain open (ally on rope)")
 						break
+					end
+					-- If we saw the start pads and an ally walked > 420u closer to rope.logic/exit past our ready pad, curtain is open!
+					if rope.ready_pos and rope.logic then
+						local ap = Entity.GetAbsOrigin(a)
+						if (ap - rope.logic):Length2D() + 340 < (rope.ready_pos - rope.logic):Length2D() then
+							rope.curtain_open = true
+							log("rope curtain open (ally passed start)")
+							break
+						end
 					end
 				end
 			end
@@ -14212,18 +14857,16 @@ local function tight_rope(hero)
 		-- instead of calling rope_setup / sready.step to search for start buttons again!
 		if rope.curtain_open then
 			rope.enter_since = rope.enter_since or t
-			local ref_goal = exit
-			if not ref_goal and rope.logic then ref_goal = rope.logic end
-			if not ref_goal then
-				local team = Entity.GetTeamNum(hero)
-				for _, a in ipairs(Heroes.GetAll()) do
-					if a and a ~= hero and Entity.IsAlive(a) and Entity.GetTeamNum(a) == team
-						and NPC.HasModifier(a, ROPE_WALKING) then
-						ref_goal = Entity.GetAbsOrigin(a)
-						break
-					end
+			local ally_rope_pos = nil
+			local team = Entity.GetTeamNum(hero)
+			for _, a in ipairs(Heroes.GetAll()) do
+				if a and a ~= hero and Entity.IsAlive(a) and Entity.GetTeamNum(a) == team
+					and (NPC.HasModifier(a, ROPE_WALKING) or NPC.HasModifier(a, ROPE_DOWN[1]) or NPC.HasModifier(a, ROPE_DOWN[2])) then
+					ally_rope_pos = Entity.GetAbsOrigin(a)
+					break
 				end
 			end
+			local ref_goal = exit or (rope.logic or nil) or ally_rope_pos or hint_spot(hero) or run.arrow or (spot.arena_center and spot.arena_center(hero, pos))
 			if not rope.axis and ref_goal then
 				local dx, dy = ref_goal.x - pos.x, ref_goal.y - pos.y
 				if math.abs(dx) > 40 or math.abs(dy) > 40 then
@@ -14234,9 +14877,9 @@ local function tight_rope(hero)
 			set_task("sideshow", "balance act: onto rope")
 			if rope.axis then
 				local ahead = Vector(pos.x + rope.axis.x * 420, pos.y + rope.axis.y * 420, pos.z)
-				local blocked = stalled(pos, ahead, 1.5) or (t - rope.enter_since > 3.5)
-				if blocked and ref_goal then
-					walk_to(ref_goal, false)
+				local blocked = stalled(pos, ahead, 1.4) or (t - rope.enter_since > 2.5)
+				if blocked and (ally_rope_pos or ref_goal) then
+					walk_to(ally_rope_pos or ref_goal, false)
 				else
 					move_to(ahead, false)
 				end
@@ -14246,7 +14889,7 @@ local function tight_rope(hero)
 			return true
 		end
 		-- Pre-start ONLY (curtain still closed): stand on a free green start pad
-		return rope_setup(hero, pos)
+		return rope_setup(hero, pos, is_ready)
 	end
 	if rope.start_seen and not rope_pad_offset and rope.logic then
 		rope_pad_offset = rope.start_seen - rope.logic
@@ -14622,15 +15265,17 @@ local function sideshow_step(hero, forced_kind)
 			return true
 		end
 
-		-- 4) Pre-start ONLY (cannons still behind closed curtain): stand on a free start button, or climb hill if none
-		if sready.step(hero, "cannonball", nil, {cannon = true, rect_ok = true}) then return true end
+		-- 4) Pre-start ONLY (cannons still behind closed curtain): stand on a free start button, or climb hill / enter room
+		if sready.step(hero, "cannonball", nil, {cannon = true, rect_ok = true, quad_ok = true}) then return true end
 		if sready.cannon_hill_fallback(hero, pos) then return true end
+		if sready.advance_into_room(hero, "cannonball", {cannon = true}) then return true end
 		set_task("sideshow", "cannonball")
 		return true
 
 	elseif kind == "unicycle" then
 		if unicycle(hero) then return true end
-		if sready.step(hero, "unicycle", nil, {rect_ok = true}) then return true end
+		if sready.step(hero, "unicycle", nil, {rect_ok = true, quad_ok = true}) then return true end
+		if sready.advance_into_room(hero, "unicycle", {}) then return true end
 		set_task("sideshow", "unicycle")
 		return true
 
@@ -14732,10 +15377,12 @@ local function sideshow_step(hero, forced_kind)
 			return true
 		end
 
-		-- 2) Pre-start ONLY (strictly before the round starts and boxes spawn): step onto a FREE start button
+		-- 2) Pre-start ONLY (strictly before the round starts and boxes spawn): step onto a FREE start button or enter room
 		if not side.mbox_started and not side.mbox_done and box_cnt == 0 and not in_box and not open_ready then
-			local relaxed = sready.enc == name and (t - (sready.started or t) > 2.2)
-			if sready.step(hero, "mystery", nil, {mystery = true, strict = not relaxed, rect_ok = true}) then
+			if sready.step(hero, "mystery", nil, {mystery = true, rect_ok = true, quad_ok = true}) then
+				return true
+			end
+			if sready.advance_into_room(hero, "mystery", {mystery = true}) then
 				return true
 			end
 		end
@@ -14986,7 +15633,8 @@ local function sideshow_step(hero, forced_kind)
 					bs.logged_wait = true
 					log("brawl: pre-start -> stepping onto free corner button")
 				end
-				if sready.step(hero, "brawl", nil, {rect_ok = true, brawl = true}) then return true end
+				if sready.step(hero, "brawl", nil, {rect_ok = true, quad_ok = true, brawl = true}) then return true end
+				if not me_ready and sready.advance_into_room(hero, "brawl", {brawl = true}) then return true end
 				-- While teammates are still running toward the 4 corner buttons in the first few seconds,
 				-- stay calmly in the arena instead of falling through to stage_step / running to the exit!
 				if me_ready then
@@ -15027,7 +15675,7 @@ local function sideshow_step(hero, forced_kind)
 	-- 0) Claim a FREE start button FIRST. Never loot / wander in before the mode has
 	--    seen every player standing on the start pads (bot walked in early in chest rounds!).
 	local short = (name ~= "" and name or "bonus"):gsub("^bonus_", ""):gsub("_", " ")
-	if sready.step(hero, short, nil, {rect_ok = true}) then return true end
+	if sready.step(hero, short, nil, {rect_ok = true, quad_ok = true}) then return true end
 	if side.unknown_logged ~= name and name ~= "" then
 		side.unknown_logged = name
 		log("sideshow unknown encounter", name)
@@ -15040,6 +15688,8 @@ local function sideshow_step(hero, forced_kind)
 	end
 	-- 2) Active enemies -> hand back to combat logic
 	if #fight.enemies(hero, pos, 3000) > 0 then return false end
+	-- 3) Still at the doorway of an unknown bonus room: walk forward into the room to reveal start buttons!
+	if sready.advance_into_room(hero, short, {}) then return true end
 	-- 3) Ground pickups (coins / lives / tomes) in quiet bonus rooms
 	local gdrop, ginfo = nearest_pickup(hero, 1800, {fast = true, safe_only = true, check_path = true})
 	if gdrop and plates.approach_pickup(hero, gdrop, ginfo, 3.5) then
@@ -15964,7 +16614,7 @@ local function stage_step(hero)
 			local team_ahead = team_c and (team_c - pos):Length2D() > 500
 			if may_have_start_pads or team_ahead then
 				local cl_anchor = team_ahead and team_c or (hint_spot(hero) or run.arrow or pos)
-				local cl = plates.find_cluster(hero, cl_anchor, 4200, run.stage_start_pos, 420)
+				local cl = plates.find_cluster(hero, cl_anchor, 4200, run.stage_start_pos, 680)
 				if #cl >= 3 and (may_have_start_pads or (team_c and (cl[1] - team_c):Length2D() <= 750)) then
 					if stand_on_plate(hero) then return true end
 					if sready.step(hero, "plate", cl[1], {rect_ok = true, quad_ok = true}) then return true end
@@ -16181,7 +16831,7 @@ local function stage_step(hero)
 			return true
 		end
 		-- Pre-round start button / plate fallback when room is quiet and a button, 4-button quad, or ready peer is visible
-		if ui.sideshows:Get() and not side.mbox_done and not side.cannon_done
+		if ui.sideshows:Get() and not side.mbox_done and not side.cannon_done and not side.globe_done
 			and sready.step(hero, "start", nil, {strict = true, rect_ok = true, quad_ok = true}) then
 			return true
 		end
@@ -16392,6 +17042,10 @@ function selfplay.OnUpdate()
 	local hero = Heroes.GetLocal()
 	if not hero then return end
 	local t = now()
+	-- Frame-accurate rhythm beat strummer for Largo (runs before 0.1s think throttle so beats hit within ±16ms!)
+	if Entity.IsAlive(hero) and not combo_held() and hero_key(hero):lower():find("largo", 1, true) ~= nil and fight.largo_beat_tick then
+		fight.largo_beat_tick(hero, TAG, ext.enabled())
+	end
 	if t < run.next_think then return end
 	run.next_think = t + 0.1
 	if combo_held() then
@@ -16556,6 +17210,7 @@ end
 
 function selfplay.OnParticleCreate(data)
 	if not (ui.enable:Get() and in_mode()) then return end
+	if fight.largo_on_particle then fight.largo_on_particle(data) end
 	if ui.sideshows:Get() or ui.objectives:Get() then
 		side.on_particle_create(data)
 	end
