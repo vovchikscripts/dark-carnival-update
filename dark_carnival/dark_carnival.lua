@@ -2253,7 +2253,7 @@ local SPEED_KEYS = {"speed", "projectile_speed", "arrow_speed", "wave_speed", "d
 
 -- never pressed on their own: second halves of two-part spells, Invoker orbs, invis, swaps,
 -- tree and clone spells, the revive-spot picker. Largo abilities: the Rhapsody/ult + song
-inputs are Rhapsody inputs, and his Frogstomp/Lick/Croak are cast by largo_step's util block
+-- inputs are Rhapsody inputs; his Frogstomp/Lick/Croak go through largo_step's util block
 local SKIP = {"_stop$", "_release$", "_end$", "_cancel$", "^kunkka_return", "return_chakram", "^invoker_quas", "^invoker_wex",
 	"^invoker_exort", "^invoker_invoke", "ghost_walk", "^mirana_invis", "switch_weapons", "timber_chain", "minefield_sign",
 	"companion_run", "crystal_clone", "^hoodwink_sharpshooter", "switch_stance", "^mirana_leap", "^dark_carnival_respawn$",
