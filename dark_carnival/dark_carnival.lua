@@ -1,7 +1,7 @@
 -- Dark Carnival, Act 2: self-play, hero select/ready/upgrades & fast post-game disconnect,
 -- combo, Sniper, build helper and Mystery Shuffle helper in one script.
 -- Бот v2.4
-local DC_VERSION = "2.4.0"
+local DC_VERSION = "2.4.1"
 -- Settings: Miscellaneous > Other > Dark Carnival (5 tabs).
 -- Coordinates with Umbrella's built-in Dark Carnival dodger, auto-search and Minigames Helpers.
 
