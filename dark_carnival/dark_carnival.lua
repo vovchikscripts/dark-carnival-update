@@ -2252,7 +2252,8 @@ local LENGTH_KEYS = {"distance", "length", "range", "dash_range", "arrow_range",
 local SPEED_KEYS = {"speed", "projectile_speed", "arrow_speed", "wave_speed", "dragon_slave_speed", "spear_speed", "travel_speed"}
 
 -- never pressed on their own: second halves of two-part spells, Invoker orbs, invis, swaps,
--- tree and clone spells, and the revive-spot picker
+-- tree and clone spells, the revive-spot picker. Largo abilities: the Rhapsody/ult + song
+inputs are Rhapsody inputs, and his Frogstomp/Lick/Croak are cast by largo_step's util block
 local SKIP = {"_stop$", "_release$", "_end$", "_cancel$", "^kunkka_return", "return_chakram", "^invoker_quas", "^invoker_wex",
 	"^invoker_exort", "^invoker_invoke", "ghost_walk", "^mirana_invis", "switch_weapons", "timber_chain", "minefield_sign",
 	"companion_run", "crystal_clone", "^hoodwink_sharpshooter", "switch_stance", "^mirana_leap", "^dark_carnival_respawn$",
@@ -3033,6 +3034,91 @@ function fight.largo_step(hero, ctx)
 			largo_log("врубили ноты (boss=%s hp=%.2f)", tostring(bossish), ctx.hp)
 			return "song"
 		end
+		-- The regular kit (Frogstomp clears around Largo, Lick pulls+heals, Croak bursts) is NOT in the
+		-- Rhapsody path and used to be skipped by the generic caster too (every Largo name was), so he
+		-- stood there swinging. The generic caster skips only the song inputs now; this block casts the
+		-- rest even on the move. It deliberately ignores ctx.max_cast_point — same rule as the notes.
+		local frog, lick, croak
+		for i = 0, 23 do
+			local ab = NPC.GetAbilityByIndex(hero, i)
+			if ab then
+				local n = (Ability.GetName(ab) or ""):lower()
+				if not frog and n:find("frogstomp", 1, true) then frog = ab
+				elseif not lick and n:find("catchy_lick", 1, true) then lick = ab
+				elseif not croak and n:find("croak_of_genius", 1, true) then croak = ab end
+			end
+		end
+		if not NPC.HasState(hero, SILENCED) and (frog or lick or croak) then
+			local hx, hy = origin(hero)
+			local pick, pick_w = nil, 0
+			for _, u in ipairs(ctx.units) do
+				if not u.immune and u.visible ~= false then
+					local w = (u.weight or 1) + (u.hero and 20 or u.big and 8 or 0)
+					if w > pick_w then pick, pick_w = u, w end
+				end
+			end
+			local function in_range(ab, u)
+				if not ab or not u then return false end
+				local range = Ability.GetCastRange(ab) or 0
+				if range <= 0 then range = 1200 end
+				return dist(hx, hy, u.x, u.y) <= range + (u.hull or 24) + 20
+			end
+			if frog and ready(hero, frog) then
+				local fflags = Ability.GetBehavior(frog) or 0
+				local radius = special(frog, RADIUS_KEYS) or 0
+				if radius <= 0 then radius = 220 end
+				if has(fflags, B_POINT) then
+					local range = Ability.GetCastRange(frog) or 0
+					if range <= 0 then range = 1000 end
+					local bx, by, score, hits = fight.best_circle(hx, hy, ctx.units, radius, range,
+						Ability.GetCastPoint(frog, true) or 0, ctx.focus)
+					if bx and (hits >= 2 or (hits >= 1 and (score or 0) >= 3)) then
+						cast_point(frog, bx, by, ctx)
+						mark(frog)
+						largo_log("лягушечий топот (%d цели)", hits or 0)
+						return "song"
+					end
+				elseif has(fflags, B_NO_TARGET) and (#ctx.units >= 2 or pick_w >= 6) then
+					Ability.CastNoTarget(frog, false, ctx.push == true, true, ctx.tag)
+					mark(frog)
+					largo_log("лягушечий топот")
+					return "song"
+				elseif has(fflags, B_UNIT) and in_range(frog, pick) then
+					Ability.CastTarget(frog, pick.npc, false, ctx.push == true, true, ctx.tag)
+					mark(frog)
+					largo_log("лягушечий топот (цель)")
+					return "song"
+				end
+			end
+			-- Lick (pull + heal) — the single best thing Largo has against a big target
+			if lick and ready(hero, lick) and in_range(lick, pick) then
+				local lflags = Ability.GetBehavior(lick) or 0
+				if has(lflags, B_UNIT) then
+					Ability.CastTarget(lick, pick.npc, false, ctx.push == true, true, ctx.tag)
+				elseif has(lflags, B_POINT) then
+					cast_point(lick, pick.x, pick.y, ctx)
+				else
+					Ability.CastNoTarget(lick, false, ctx.push == true, true, ctx.tag)
+				end
+				mark(lick)
+				largo_log("Catchy Lick")
+				return "song"
+			end
+			-- Croak of Genius — burst on the same target
+			if croak and ready(hero, croak) and in_range(croak, pick) then
+				local cflags = Ability.GetBehavior(croak) or 0
+				if has(cflags, B_UNIT) then
+					Ability.CastTarget(croak, pick.npc, false, ctx.push == true, true, ctx.tag)
+				elseif has(cflags, B_POINT) then
+					cast_point(croak, pick.x, pick.y, ctx)
+				else
+					Ability.CastNoTarget(croak, false, ctx.push == true, true, ctx.tag)
+				end
+				mark(croak)
+				largo_log("Croak of Genius")
+				return "song"
+			end
+		end
 		return nil
 	end
 	-- Inside the Rhapsody. Nothing to sing to and everyone's healthy? Bow out and attack again.
@@ -3308,9 +3394,9 @@ local U = {}
 local VERSION = DC_VERSION
 local CONFIG = "dc_updater"
 local SCRIPT_NAMES = {"dark_carnivalv2.4.lua", "dark_carnivalv2.3.lua", "dark_carnival.lua"}
-local REPO = "" -- <- owner/repo of the public update repository, e.g. "madonchik123/dark-carnival"
+local REPO = "vovchikscripts/dark-carnival-update"
 local FILE = "dark_carnival/dark_carnival.lua"
-local LATEST = "dark_carnival/latest.txt"
+local LATEST = "latest.txt"
 local TAG = "dark-carnival-v"
 -- raw + jsdelivr CDNs, same fallback chain as dc_stats
 local MIRROR_TPL = {
@@ -5766,6 +5852,12 @@ local function on_event(name, data)
 	elseif name == "ui_notification" and data.notification_type == 15 and hero then
 		-- an optional objective started: log its units (some names are still guesses)
 		run.survey_optional_at = now() + 2
+	elseif name == "ui_notification" and (data.notification_type == 16 or data.notification_type == 21 or data.notification_type == 22) then
+		-- 16 ~ elite NPC/gift toast (elite_name_index/elite_surname_index); 21/22 ~ round start/open.
+		-- Never mapped to a panel — log the payload so the next log names it.
+		local kv = {}
+		for k, v in pairs(data) do kv[#kv + 1] = tostring(k) .. "=" .. tostring(v) end
+		log("notif", data.notification_type, table.concat(kv, " "))
 	end
 end
 
@@ -8570,6 +8662,19 @@ local function handle_dialog(hero)
 	if not pick and not safe_only and (need_talk or is_tuner or d.visit > 1) and t - d.opened > 1.10 then
 		pick = 0
 	end
+	-- Free-choice funhouse NPCs (Zappy/Tonko/Bashy/Splashy/Tubby/OgreMagi/Ditto/Doozy/ScrollDealer/Crumpy/
+	-- Egg Keeper): when Build Helper publishes no pick, take option 0 anyway — every option is a free gain,
+	-- walking away grants nothing. Rubick spends gold, Scrappy/LifeBroker are destructive (handled above).
+	if not pick and not safe_only then
+		local ln = d.npc:lower()
+		local free = ln:find("zappy", 1, true) or ln:find("tonko", 1, true) or ln:find("bashy", 1, true)
+			or ln:find("splashy", 1, true) or ln:find("tubby", 1, true) or ln:find("ogre_magi", 1, true)
+			or ln:find("ditto", 1, true) or ln:find("doozy", 1, true) or ln:find("scroll_dealer", 1, true)
+			or ln:find("crumpy", 1, true) or ln:find("souvenir_dealer", 1, true) or ln:find("egg_keeper", 1, true)
+		if free and t - d.opened > (d.visit > 1 and 1.0 or 1.35) then
+			pick = 0
+		end
+	end
 	if pick and pick >= 0 and t - d.opened > 0.45 then
 		log("pick", pick, d.npc)
 		net.pick_option(pick, d.entindex)
@@ -10794,7 +10899,7 @@ local function optional_step(hero)
 				-- our (deterministic) pairing said it was ours. Re-check unoccupied right here and
 				-- fall back to the guard role when every pad is taken.
 				if my_btn and held(my_btn, 92, hero) then
-					my_btn = closest(hero, active_btns, function(b) return held(b, 92, hero) end)
+					my_btn = closest(hero, active_btns, function(b) return not held(b, 92, hero) end)
 				end
 				if my_btn then
 					objective_walk(hero, Entity.GetAbsOrigin(my_btn), 48, {circle_hold = true, hold_r = 52, center_r = 24, exact_pad = true})
