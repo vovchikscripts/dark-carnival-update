@@ -1,5 +1,5 @@
 
-local DC_VERSION = "2.5.1"
+local DC_VERSION = "2.5.3"
 
 local __loaders, __loaded = {}, {}
 local function __require(name)
@@ -2598,7 +2598,9 @@ local function precious_ok(ctx)
 		if u.big or u.hero then return true end
 		if (u.hits_to_kill or 99) > (careful and 2.6 or 2.0) then heavy = heavy + 1 end
 	end
-	return heavy >= (careful and 6 or 3)
+	-- A genuine crowd (5+ bodies) is a valid ult window even if every mob dies to one hit;
+	-- the ult wipes the room and the DPS payoff is real. Careful mode keeps the strict bar.
+	return heavy >= (careful and 6 or 3) or (not careful and #(ctx.units or {}) >= 5)
 end
 
 -- An AoE is worth it when it catches a hero or boss, enough creeps, or 1 meaningful target while kiting / as a caster.
@@ -2679,6 +2681,27 @@ function fight.cast_spell(ability, ctx)
 	local hero = ctx.hero
 	if not ready(hero, ability) or NPC.HasState(hero, SILENCED) or #ctx.units == 0 then return false end
 	local info = fight.spell_info(ability)
+	if not info and Ability.IsUltimate(ability) then
+		-- A unit/no-target ult whose behavior we cannot classify (e.g. Legion Commander's Duel,
+		-- Venomancer's noxious_plague when the AoE radius special is unreadable) must still be
+		-- castable — silently never firing is the reported bug. Rebuild a sane shape instead.
+		local b = (Ability.GetBehavior and (Ability.GetBehavior(ability, true) or Ability.GetBehavior(ability, false))) or 0
+		local team = (Ability.GetTargetTeam and Ability.GetTargetTeam(ability)) or 0
+		local base = {radius = 300, width = 0, length = 0, speed = 0,
+			delay = (Ability.GetCastPoint and Ability.GetCastPoint(ability, false)) or 0,
+			range = (Ability.GetCastRange and Ability.GetCastRange(ability)) or 0}
+		if has(b, B_UNIT) then
+			base.kind = has(team, TEAM_ENEMY_BIT) and "unit" or "self"
+		elseif has(b, B_NO_TARGET) then
+			base.kind = "around"
+		elseif has(b, B_POINT) then
+			base.kind = "ground"
+		end
+		if base.kind then
+			log("ult fallback:", Ability.GetName(ability), "=>", base.kind)
+			info = base
+		end
+	end
 	if not info then return false end
 	if ctx.max_cast_point and (info.delay or 0) > ctx.max_cast_point then return false end
 	local hx, hy = origin(hero)
@@ -4028,7 +4051,7 @@ local LT = ru and {
 	available = "доступна версия %s",
 	loading = "скачиваю %s...",
 	done = "обновлено до %s, перезагрузи скрипты",
-	err_net = "GitHub не ответил, попробуй позже",
+	err_net = "GitHub не ответил. Проверь сеть / включи VPN, либо положи файл в скрипты вручную",
 	err_file = "файл пришёл битым, попробуй позже",
 	err_write = "не могу записать файл скрипта",
 	err_path = "скрипт не найден, скачай вручную",
@@ -4042,7 +4065,7 @@ local LT = ru and {
 	available = "version %s is available",
 	loading = "downloading %s...",
 	done = "updated to %s, reload scripts",
-	err_net = "GitHub did not answer, try later",
+	err_net = "GitHub did not answer. Check the network / use a VPN, or drop the file in scripts manually",
 	err_file = "file came broken, try later",
 	err_write = "cannot write the script file",
 	err_path = "script file not found, download it manually",
@@ -4051,10 +4074,17 @@ local LT = ru and {
 	github_ok = "update to %s installed",
 }
 
+-- accepts "2.5" and "2.5.0": the repo once published a two-part latest.txt, and the strict
+-- three-part pattern silently zeroed it (the updater went quiet = "GitHub did not answer")
 local function vnum(v)
-	local a, b, c = tostring(v or ""):match("^(%d+)%.(%d+)%.(%d+)$")
+	local s = tostring(v or "")
+	local a, b, c = s:match("^(%d+)%.(%d+)%.(%d+)$")
+	if not a then
+		a, b = s:match("^(%d+)%.(%d+)$")
+		c = "0"
+	end
 	if not a then return 0 end
-	return tonumber(a) * 1000000 + tonumber(b) * 1000 + tonumber(c)
+	return tonumber(a) * 1000000 + tonumber(b) * 1000 + (tonumber(c) or 0)
 end
 
 local function mirrors()
@@ -4164,20 +4194,74 @@ function U.auto_on()
 	return true
 end
 
+-- Version probe: latest.txt lives on a BRANCH ref, and jsdelivr edge nodes can serve a stale
+-- (older but VALID) copy for hours after a publish (observed: gcore/cdn kept serving "2.4.3" while
+-- main already said "2.5.1"). A plain first-success chain then reports "you have the latest version"
+-- forever. Fix: query EVERY mirror and keep the HIGHEST valid version (a stale mirror can only
+-- under-report). The heavy script download stays on the immutable tag + first-success chain.
 function U.check(manual)
 	if U.state == "checking" or U.state == "loading" or U.state == "done" then return end
 	if REPO == "" then U.state, U.err = "error", "unset"; U.render() return end
 	U.state, U.err = "checking", nil
+	U.err_codes = nil
+	U.fail_codes = {}
 	U.render()
-	mirror_get("main", LATEST, function(body) return body:match("^%s*(%d+%.%d+%.%d+)%s*$") ~= nil end, function(body)
-		local want = body and body:match("^%s*(%d+%.%d+%.%d+)%s*$")
+	local list = mirrors()
+	if #list == 0 then U.state, U.err = manual and "error" or "idle", "err_net"; U.render() return end
+
+	-- Sequential probe of EVERY mirror instead of four parallel requests on one "dc_updater" tag:
+	-- the parallel design depended on ALL FOUR callbacks firing, but Umbrella's HTTP layer dispatches
+	-- same-tag callbacks to the latest registration, so responses were swallowed and the check never
+	-- completed (or only fell through the os.clock deadline with best = nil) = "GitHub не ответил"
+	-- on every single poll. The dc-build-brain stats loader uses the sequential same-tag chain and
+	-- demonstrably works — mirror it. Highest valid version wins (stale edges under-report, fine).
+	local best, finalized = nil, false
+	local idx = 0
+	local cur_done = {}
+	local next_attempt -- forward declaration: advance() references it before its definition below
+
+	local function finish()
+		if finalized then return end
+		finalized = true
+		U.check_deadline = nil
+		U.check_finish = nil
+		if Log and Log.Write and U.fail_codes and #U.fail_codes > 0 then
+			Log.Write("[Updater] mirrors: " .. table.concat(U.fail_codes, ",") .. (best and (" | best=" .. best) or " | ALL FAILED"))
+		end
+		local want = best
 		if not want then
-			U.state, U.err = manual and "error" or "idle", "err_net"
+			-- No mirror answered (edge failures / filtered or DPI-throttled network). If a previous check
+			-- had already spotted a newer build, install it instead of showing a dead-end error;
+			-- auto-polls stay silent otherwise (no fake error toast every hour).
+			local cached = ""
+			if Config and Config.ReadString then cached = Config.ReadString(CONFIG, "upd_latest", "") or "" end
+			if vnum(cached) > vnum(VERSION) then
+				pcall(Config.WriteInt, CONFIG, "upd_fail", 0)
+				U.latest, U.state = cached, "available"
+				U.render()
+				if U.auto_on() then U.install() end
+				return
+			end
+			-- Backoff: after consecutive dead-network checks, auto-polls wait 10/20/30 minutes
+			-- instead of hammering a broken route every BUMP_BETWEEN seconds.
+			local fails = 0
+			if Config and Config.ReadInt then fails = Config.ReadInt(CONFIG, "upd_fail", 0) or 0 end
+			fails = fails + 1
+			pcall(Config.WriteInt, CONFIG, "upd_fail", fails)
+			U.next_check = os.time() + math.min(600 * fails, 1800)
+			if manual then
+				U.err_codes = table.concat(U.fail_codes or {}, ",")
+				U.state, U.err = "error", "err_net"
+			else
+				U.state, U.err = "idle", nil
+			end
 			U.render()
 			return
 		end
+		pcall(Config.WriteInt, CONFIG, "upd_fail", 0)
 		pcall(Config.WriteInt, CONFIG, "upd_checked", os.time())
 		pcall(Config.WriteString, CONFIG, "upd_latest", want)
+		pcall(Config.WriteInt, CONFIG, "upd_mirror", U.win_mirror or 1)
 		U.latest = want
 		if vnum(want) <= vnum(VERSION) then
 			U.state = "latest"
@@ -4187,9 +4271,74 @@ function U.check(manual)
 		U.state = "available"
 		U.render()
 		if U.auto_on() then U.install() end
-	end)
-end
+	end
 
+	local function advance(cur, fn)
+		if cur_done[cur] then return end
+		cur_done[cur] = true
+		fn()
+		next_attempt()
+	end
+
+	local function report(cur, code, body)
+		advance(cur, function()
+			local trimmed = body and body:gsub("^%s+", ""):gsub("%s+$", "") or nil
+			local want = trimmed and trimmed:match("^(%d+%.%d+%.?%d*)$")
+			if want then
+				if not best or vnum(want) > vnum(best) then
+					best = want
+					U.win_mirror = cur
+					pcall(Config.WriteInt, CONFIG, "upd_mirror", cur)
+				end
+			else
+				U.fail_codes[#U.fail_codes + 1] = string.format("%d:%s", cur, tostring(code))
+			end
+		end)
+	end
+
+	next_attempt = function()
+		idx = idx + 1
+		if idx > #list then finish() return end
+		local cur = idx
+		local url = string.format(list[cur], "main", LATEST)
+		-- primary transport: HTTP.Request (same contract the dc-build-brain stats loader uses)
+		local sent
+		local ok = pcall(function()
+			sent = HTTP.Request("GET", url, {timeout = NET_TIMEOUT}, function(res)
+				local code = tonumber(res and res.code) or 0
+				local body = code == 200 and type(res.response) == "string" and res.response or nil
+				report(cur, code, body)
+			end, "dc_updater_check")
+		end)
+		if ok and sent ~= false then return end
+		-- primary could not even dispatch (error / returned false): try the lowercase builder transport
+		-- (documented as the modern Umbrella HTTP API). If it also does not exist, count a send failure.
+		if type(http) == "table" and type(http.request) == "function" then
+			local dispatched = false
+			local ok2 = pcall(function()
+				local bld = http.request(url)
+				if type(bld) == "table" and type(bld.send) == "function" then
+					if bld.timeout then pcall(bld.timeout, bld, NET_TIMEOUT) end
+					bld:send(function(status, resp_body, success)
+						local code = tonumber(status) or 0
+						local body = code == 200 and type(resp_body) == "string" and resp_body or nil
+						report(cur, code, body)
+					end)
+					dispatched = true
+				end
+			end)
+			if ok2 and dispatched then return end
+		end
+		advance(cur, function()
+			U.fail_codes[#U.fail_codes + 1] = string.format("%d:send", cur)
+		end)
+	end
+
+	next_attempt()
+	-- the deadline only needs to cover the full sequential chain (NET_TIMEOUT per mirror + slack)
+	U.check_deadline = os.clock() + NET_TIMEOUT * #list + 10
+	U.check_finish = finish
+end
 function U.install()
 	local want = U.latest
 	if not want or vnum(want) <= vnum(VERSION) then return end
@@ -4255,6 +4404,9 @@ function U.tick()
 		pcall(Engine.ReloadScriptSystem)
 		return
 	end
+	if U.state == "checking" and U.check_deadline and os.clock() > U.check_deadline then
+		if U.check_finish then U.check_finish() end
+	end
 	local t = os.time()
 	if t < clock0 + CHECK_ON_START_DELAY or t < (U.next_check or 0) then return end
 	U.next_check = t + BUMP_BETWEEN
@@ -4278,6 +4430,7 @@ function U.render()
 	local text, btn
 	if st == "error" then
 		text = LT[err or "err_net"]
+		if U.err_codes and U.err_codes ~= "" then text = text .. ((ru and " · коды: " or " · codes: ") .. U.err_codes) end
 		if U.latest then text = text .. ((ru and " · доступна " or " · available ") .. U.latest) end
 		btn = LT.check
 	elseif st == "available" or st == "loading" or st == "done" then
@@ -5986,7 +6139,26 @@ local function order(kind, target, pos, ability, skip_clip)
 		local dest = walk and pos or Entity.GetAbsOrigin(target)
 		local clipped = hazard_clip(from, dest, chase and (NPC.GetAttackRange(hero) + 60) or nil)
 		if not clipped then
-			-- wait at the edge for it to land
+			-- wait at the edge for it to land — but don't freeze tick after tick:
+			-- try to slide perpendicular around the hazard first (user report: stand-AFK / 1s-walk stutters).
+			if t >= (run.hazard_slide or 0) then
+				local ddx, ddy = dest.x - from.x, dest.y - from.y
+				local dl = math.sqrt(ddx * ddx + ddy * ddy)
+				if dl > 1 then
+					local ux, uy = ddx / dl, ddy / dl
+					for _, s in ipairs({1, -1}) do
+						local px, py = from.x - uy * 170 * s, from.y + ux * 170 * s
+						local ok_g = (not GridNav.IsTraversable) or GridNav.IsTraversable(Vector(px, py, from.z))
+						if ok_g and (not shared.danger_at or shared.danger_at(px, py) <= 0) then
+							Player.PrepareUnitOrders(player, ORDER.DOTA_UNIT_ORDER_MOVE_TO_POSITION, nil, Vector(px, py, from.z), nil, ISSUER, hero, false, false, cb, true, TAG)
+							run.hazard_slide = t + 1.0
+							run.next_order = t + 0.3
+							log("hazard edge, sliding aside")
+							return
+						end
+					end
+				end
+			end
 			if t >= (run.hazard_hold or 0) then
 				run.hazard_hold = t + 0.5
 				Player.PrepareUnitOrders(player, ORDER.DOTA_UNIT_ORDER_HOLD_POSITION, nil, Vector(0, 0, 0), nil, ISSUER, hero, false, false, cb, true, TAG)
@@ -6223,7 +6395,7 @@ local function read_hud()
 	if run.encounter ~= prev_enc then
 		run.plate_avoid, run.plate_entered_at, run.plate_overlap_since, run.plate_lock_until = nil, nil, nil, nil
 		run.nav_cache, run.nav_cache_n, run.path_ok_cache, run.ent_cache = nil, 0, nil, nil
-		run.boss_center_pt, run.last_boss_pos, run.pickup_watch, run.brawl_state, run.last_ping = nil, nil, nil, nil, nil
+		run.boss_center_pt, run.last_boss_pos, run.pickup_watch, run.brawl_state, run.brawl_done, run.last_ping = nil, nil, nil, nil, false, nil
 		local entering_bonus = run.encounter:find("^bonus_") or run.encounter:find("^sideshow_") or run.encounter:find("^minigame_")
 		local leaving_bonus = prev_enc:find("^bonus_") or prev_enc:find("^sideshow_") or prev_enc:find("^minigame_")
 		if (entering_bonus or leaving_bonus) and run.side_reset then
@@ -6232,7 +6404,7 @@ local function read_hud()
 		if entering_bonus then
 			if plates.retire_airlock then plates.retire_airlock() end
 			if run.sready_reset then run.sready_reset(run.encounter) end
-			if plates.get_scene_lists then plates.get_scene_lists(true) end
+			if plates.clear_nav_cache then plates.clear_nav_cache() elseif plates.get_scene_lists then plates.get_scene_lists(true) end
 			local lh_b = Heroes.GetLocal()
 			if lh_b then run.stage_start_pos = Entity.GetAbsOrigin(lh_b) end
 			run.stage_start_at = now()
@@ -6240,8 +6412,10 @@ local function read_hud()
 		end
 	end
 	-- Keep fight.brawl OFF during Big Top Brawl pre-start (while standing on the 4 corner start buttons!)
-	-- so we never chase/cast spells on friendly heroes before the PvP round actually begins.
-	fight.brawl = run.encounter == "bonus_player_battle" and (run.brawl_state ~= nil and run.brawl_state.started == true) and not run.backstage_open
+	-- and OFF once the round ends (run.brawl_done / run.backstage_open).
+	fight.brawl = run.encounter == "bonus_player_battle" and not run.brawl_done
+		and (run.brawl_state ~= nil and run.brawl_state.started == true and not run.brawl_state.done)
+		and not run.backstage_open
 	local list = hud_panel("StageObjectiveList")
 	local out = {}
 	if list then
@@ -6334,6 +6508,7 @@ local function on_event(name, data)
 			log("show_airlock_arrow ignored: junk coordinates", string.format("%.0f,%.0f", ax, ay))
 		else
 			run.arrow = Vector(ax, ay, az)
+			run.exit_last = run.arrow
 			-- On boss stages (or once Survive isn't counting down), the airlock arrow only appears when the exit unlocks
 			if run.had_boss_obj or run.objectives.DefeatBoss ~= nil or run.objectives.Survive ~= false then
 				run.backstage_open = true
@@ -6420,6 +6595,10 @@ local function on_event(name, data)
 		run.backstage_open = true
 		run.backstage_event = true
 		fight.brawl = false
+		if run.encounter == "bonus_player_battle" or run.brawl_state then
+			run.brawl_done = true
+			if run.brawl_state then run.brawl_state.done = true end
+		end
 		run.barrier_cache, run.barrier_locked, run.barrier_tgt, run.in_vestibule = nil, nil, nil, nil
 		if plates.clear_nav_cache then plates.clear_nav_cache() else run.wall_cells, run.path, run.last_move = nil, nil, nil end
 		run.last_move = nil
@@ -6438,14 +6617,26 @@ local function on_event(name, data)
 		run.nav_stick = nil
 	run.plate_unmet_since = nil
 		run.had_boss_obj, run.had_survive_obj, run.boss_killed, run.boss_killed_at = false, false, false, nil
-		local was_brawl_prep = (run.encounter == "bonus_player_battle") and run.brawl_state and not run.brawl_state.started
-			and (now() - (run.brawl_state.entered or now())) >= 2.5
-		if was_brawl_prep then
-			run.brawl_state.started = true
-			fight.brawl = true
-			log("brawl: FIGHT started (ui_notification 0)")
-		else
-			run.brawl_state, run.last_ping = nil, nil
+		local in_brawl_n0 = (run.encounter == "bonus_player_battle")
+		if in_brawl_n0 and run.brawl_state then
+			if run.brawl_state.done or run.brawl_done then
+				run.brawl_done = true
+				run.brawl_state.done = true
+				fight.brawl = false
+			elseif run.brawl_state.started then
+				fight.brawl = true
+			elseif (run.brawl_state.max_ready or 0) >= 2
+				or (run.brawl_state.saw_ready and (now() - (run.brawl_state.entered or now())) >= 4.0) then
+				run.brawl_state.started = true
+				run.brawl_state.started_at = now()
+				fight.brawl = true
+				log("brawl: FIGHT started (ui_notification 0)")
+			else
+				-- Stage-entry curtain open before heroes stepped onto start buttons: stay in pre-start!
+				fight.brawl = false
+			end
+		elseif not in_brawl_n0 then
+			run.brawl_state, run.brawl_done, run.last_ping = nil, false, nil
 		end
 		run.last_boss_pos, run.boss_center_pt = nil, nil
 		run.opened_chests, run.chest_watch, run.chest_loot_until, run.channel_wait = {}, nil, nil, nil
@@ -6471,9 +6662,11 @@ local function on_event(name, data)
 		run.boss_samples, run.boss_hopeless, run.survive_boss, run.timed_stage, run.arrow = nil, nil, nil, nil, nil
 		run.rope_fresh = true
 		run.escort_vip, run.escort_since, run.escort_rocks, run.escort_watch, run.escort_roam, run.escort_waiting, run.next_channel_click = nil, nil, nil, nil, nil, nil, nil
-		if run.side_reset then run.side_reset() end
-		if run.sready_reset then run.sready_reset(run.encounter or "") end
-		if plates.get_scene_lists then plates.get_scene_lists(true) end
+		if not (in_brawl_n0 and (run.brawl_done or (run.brawl_state and (run.brawl_state.started or run.brawl_state.done)))) then
+			if run.side_reset then run.side_reset() end
+			if run.sready_reset then run.sready_reset(run.encounter or "") end
+		end
+		if plates.clear_nav_cache then plates.clear_nav_cache() elseif plates.get_scene_lists then plates.get_scene_lists(true) end
 	elseif name == "ui_notification" and data.notification_type == 18 then
 		-- Mystery Box shuffle/preview round started: lock out premature pick clicks until notification 7
 		run.mbox_picking = false
@@ -8599,6 +8792,13 @@ local function waypoint(pos, goal)
 	-- Final hop straight at the goal when it's both close and wide-clear (open exit arch / door):
 	-- uses hull-width clearance so we never cut straight into a wooden fence corner!
 	if (pos - goal):Length2D() <= 900 and plates.clear_line_wide(pos, goal, 26) then
+		-- exit rush: the doorway point itself may sit in an unwalkable lip cell ("1 step short");
+		-- aim deeper INSIDE the arch so the hero always completes the step into the trigger zone.
+		if run.backstage_since then
+			local dx, dy = goal.x - pos.x, goal.y - pos.y
+			local dl = math.sqrt(dx * dx + dy * dy)
+			if dl > 1 then return Vector(goal.x + dx / dl * 150, goal.y + dy / dl * 150, goal.z) end
+		end
 		return goal
 	end
 	local c = ensure_path(pos, goal, false)
@@ -8829,11 +9029,18 @@ walk_to = function(goal, attack_move)
 				-- Farther away (> 460u), route via a nudged BuildPath bend or tangential skirt so we NEVER slam into walls!
 				local dist_g = (goal - pos):Length2D()
 				if dist_g <= 460 then
-					run.walk_direct = {goal = goal, until_t = t + 2.2, chk_x = pos.x, chk_y = pos.y, chk_t = t}
+					-- aim a bit deeper INSIDE the arch so the step always completes (same reason as the <=900 hop)
+					local ok_g = goal
+					if run.backstage_since then
+						local dx, dy = goal.x - pos.x, goal.y - pos.y
+						local dl = math.sqrt(dx * dx + dy * dy)
+						if dl > 1 then ok_g = Vector(goal.x + dx / dl * 150, goal.y + dy / dl * 150, goal.z) end
+					end
+					run.walk_direct = {goal = ok_g, until_t = t + 2.2, chk_x = pos.x, chk_y = pos.y, chk_t = t}
 					run.path = nil
 					log(run.backstage_since and "exit rush: direct engine route through the arch" or "sideshow: direct engine route")
 					w.x, w.y, w.t = pos.x, pos.y, t
-					move_to(goal, attack_move)
+					move_to(ok_g, attack_move)
 					return
 				end
 				local dside = (w.stalls % 2 == 0) and (run.detour_side or 1) or -(run.detour_side or 1)
@@ -9833,6 +10040,9 @@ local function size_up(units, hero)
 			if htk <= 2.2 then w = w * 0.55
 			elseif htk <= 4.2 then w = w * 0.76 end
 		end
+		-- Buffy AND hitting hard (e.g. DC elite/siege mobs): real pressure, so the allowance/evade
+		-- math disengages instead of trading into a wall (user report: strong creeps not detected).
+		if not u.hero and htk >= 8 and dmg >= dmg_div * 1.1 then w = w * 1.6 end
 		local name = NPC.GetUnitName(u.npc)
 		local ranged = NPC.IsRanged(u.npc) or SHOOTERS[name] == true
 		-- a ranged mob can't be outrun, only kept at a distance; its reach counts a bit less
@@ -10615,6 +10825,51 @@ local function best_spot(hx, hy, z, units, margin, goal, pull)
 	return best_x, best_y, here, best_c, move_x, move_y
 end
 
+-- One-shot entity survey per boss encounter (to identify the saw-spawn hazards and the
+-- revival-coffin by name in the debug log). Runs once per boss encounter automatically and
+-- repeats every ~5s only while the Debug Log switch is on.
+local function boss_dump(hero)
+	local t = now()
+	local kind = run.encounter or "boss"
+	local key = tostring(kind)
+	if run.bdump_enc == key and not (ui.debug and ui.debug:Get()) then return end
+	if run.bdump_enc == key and t < (run.bdump_next or 0) then return end
+	run.bdump_enc = key
+	run.bdump_next = t + 5
+	local pos = Entity.GetAbsOrigin(hero)
+	Log.Write(string.format("[bdump] %s pos=(%.0f,%.0f,%.0f)", tostring(kind), pos.x, pos.y, pos.z or 0))
+	local n_ent = 0
+	for _, e in ipairs(Entities.GetAll()) do
+		if e ~= hero then
+			local ok_o, o = pcall(Entity.GetAbsOrigin, e)
+			if ok_o and o then
+				local d = (o - pos):Length2D()
+				if d <= 2600 then
+					local cn = "?"
+					local ok_cn, cnv = pcall(Entity.GetClassName, e)
+					if ok_cn and cnv then cn = cnv end
+					local un = ""
+					local ok_n, unv = pcall(NPC.GetUnitName, e)
+					if ok_n and unv then un = unv end
+					local mods = {}
+					local ok_ms, ms = pcall(NPC.GetModifiers, e)
+					if ok_ms and ms then
+						for _, m in ipairs(ms) do
+							local ok_mn, mn = pcall(Modifier.GetName, m)
+							if ok_mn and mn and mn ~= "" then mods[#mods + 1] = mn end
+						end
+					end
+					Log.Write(string.format("[bdump] %s d=%.0f pos=(%.0f,%.0f) unit=%s mods=%s",
+						tostring(cn), d, o.x, o.y, tostring(un), table.concat(mods, ",")))
+					n_ent = n_ent + 1
+					if n_ent >= 70 then break end
+				end
+			end
+		end
+	end
+	Log.Write(string.format("[bdump] --- end of %s survey (%d entities) ---", tostring(kind), n_ent))
+end
+
 -- `goal`/`pull`: somewhere to work toward while fighting (next waypoint along a corridor or exit).
 -- `anchor`: a softer pull (the exit during a survive stage) that keeps the hunt & kiting leaning toward the door.
 -- `goal_final`: final destination used for A* `walk_to` fallback when local rings can't pass a tight turn.
@@ -10622,6 +10877,15 @@ end
 local function combat_step(hero, units, goal, pull, anchor, goal_final, exit_rush)
 	local t = now()
 	local pos = Entity.GetAbsOrigin(hero)
+	-- One-shot entity survey on boss-looking encounters (saw spawners / coffin detection)
+	local enc_b = (run.encounter or ""):lower()
+	if (ui.debug and ui.debug:Get()) then
+		if enc_b:find("boss", 1, true) or enc_b:find("king", 1, true) or enc_b:find("ringmaster", 1, true)
+			or enc_b:find("cogliacci", 1, true) or enc_b:find("puppet", 1, true)
+			or wants("DefeatBoss") or (spot.boss ~= nil) then
+			boss_dump(hero)
+		end
+	end
 	local hx, hy = pos.x, pos.y
 	-- King of Puppets safe circle: the dark outside it drains/kills, so step INTO it the moment it
 	-- appears - before swinging, kiting or spells. The built-in Dodger only saves against telegraphs;
@@ -11017,7 +11281,8 @@ local function combat_step(hero, units, goal, pull, anchor, goal_final, exit_rus
 				local dest = goal_final or goal
 				local d_now = fight.dist(hx, hy, dest.x, dest.y)
 				local d_new = fight.dist(x, y, dest.x, dest.y)
-				local pad_d = exit_rush and 40 or 65
+				-- Gate is open: ANY retreat step that does not strictly close on the door is rejected (was +40 tolerance)
+				local pad_d = exit_rush and -25 or 65
 				if d_new > d_now + pad_d and (hp > 0.08 or d_now < 2200) then
 					retreat_from_exit = true
 				end
@@ -11033,8 +11298,11 @@ local function combat_step(hero, units, goal, pull, anchor, goal_final, exit_rus
 	end
 	if not exit_rush and ready and target then return shoot() end
 
-	-- Gate open and we still stand: commit to the door — no dithering micro-moves at the threshold (bug #1)
-	if goal and exit_rush and hp >= 0.30 and not evade then
+	-- Gate open — or we are standing by the barrier with the door inside arm's reach:
+	-- walk INTO it. No dithering micro-moves at the threshold (user report: stood oscillating at the door).
+	local dest_commit = goal_final or goal
+	local d_commit = dest_commit and fight.dist(hx, hy, dest_commit.x, dest_commit.y) or math.huge
+	if goal and hp >= 0.30 and not evade and (exit_rush or d_commit <= 950) then
 		walk_to(goal_final or goal, false)
 		return true
 	end
@@ -11092,7 +11360,12 @@ local function combat_step(hero, units, goal, pull, anchor, goal_final, exit_rus
 			return true
 		end
 		local x, y, here_c, best_c, mx, my = best_spot(hx, hy, pos.z, units, buffer or 0, goal, pull)
-		if here_c - best_c > 0.15 then return move(x, y, "to_exit") end
+	-- Never micro-kite away from the exit: only accept the sideways step when it does not push us
+	-- further from the door (140u grace — exactly what stopped the x<->gate oscillation in the log)
+	local dest_keep = goal_final or goal
+	local d_keep_now = fight.dist(hx, hy, dest_keep.x, dest_keep.y)
+	local d_keep_new = fight.dist(x, y, dest_keep.x, dest_keep.y)
+		if here_c - best_c > 0.15 and d_keep_new <= d_keep_now + 140 then return move(x, y, "to_exit") end
 		-- Never freeze in a tight corridor when local rings are hedged by walls/mobs: follow A* instead
 		if not evade and (hp > 0.25 or (pull or 0) >= 1.5) and (dest_goal - pos):Length2D() > 140 then
 			set_task("to_exit")
@@ -11112,6 +11385,13 @@ local function combat_step(hero, units, goal, pull, anchor, goal_final, exit_rus
 		local ud = fight.dist(hx, hy, u.x, u.y)
 		local same_lane = ud <= 160 or clear_line(pos, Vector(u.x, u.y, pos.z))
 		local sc = ud + (same_lane and 0 or 900)
+		-- Teammate-revival coffin / tombstone marker: beating it revives a fallen ally but it is NEVER
+		-- worth more than the live fight — hit the boss first (user report). Deprioritize hard.
+		local un = NPC.GetUnitName(u.npc) or ""
+		if un:find("coffin", 1, true) or un:find("casket", 1, true) or un:find("tombstone", 1, true)
+			or un:find("crypt", 1, true) or un:find("revive", 1, true) or un:find("respawn", 1, true) then
+			sc = sc + 2600
+		end
 		if is_boss_stage and u.big and same_lane then sc = sc - 350 end
 		if u.ranged and ud < 1000 and same_lane then sc = sc - 250 end
 		if anchor and not u.ranged then
@@ -12020,6 +12300,27 @@ local function optional_step(hero)
 	if #outposts > 0 then
 		-- mid-channel: ANY order would break it! Track channeling so when it finishes we immediately resume acting (zero 5-10s AFK!)
 		if __hero_channel_like(hero) then
+			-- A washout crowd is closing in / we're already hurt: abandon the channel NOW instead of dying on it
+			-- (user report: channeled under 17 enemies from 100% -> 15% hp and died on the spot twice).
+			local hp_ch_now = hp_frac(hero)
+			local foes_now = ui.fight:Get() and fight.enemies(hero, pos, 520) or {}
+			if hp_ch_now <= 0.32 or #foes_now >= 10 or (#foes_now >= 6 and hp_ch_now <= 0.62) then
+				__reset_pchan()
+				run.channel_wait = nil
+				run.outpost_abort_at = now()
+				local cx, cy = 0, 0
+				for _, f in ipairs(foes_now) do cx = cx + f.x; cy = cy + f.y end
+				local away = pos
+				if #foes_now > 0 then
+					cx, cy = cx / #foes_now, cy / #foes_now
+					local ang = math.atan(pos.y - cy, pos.x - cx)
+					away = Vector(pos.x + math.cos(ang) * 750, pos.y + math.sin(ang) * 750, pos.z)
+				end
+				log("outpost: abort channel, retreat", string.format("hp=%.2f foes=%d", hp_ch_now, #foes_now))
+				set_task("retreat")
+				move_to(away, false)
+				return true
+			end
 			if run.channel_wait then
 				run.channel_wait.was_chan = true
 				run.channel_wait.chan_start = run.channel_wait.chan_start or now()
@@ -12070,6 +12371,8 @@ local function optional_step(hero)
 			free = closest(hero, inc_ops, function(npc) return held(npc, 200, hero) end) or closest(hero, inc_ops)
 		end
 		if free then
+			-- Fresh off an abort: keep kiting, don't path back into the same washout this instant
+			if run.outpost_abort_at and now() - run.outpost_abort_at < 25 then return false end
 			local fpos = Entity.GetAbsOrigin(free)
 			local d = (fpos - pos):Length2D()
 			local t_now = now()
@@ -12620,9 +12923,9 @@ function side.reset_fx()
 	side.hazards, side.rewards, side.pads, side.projs, side.seen_fx = {}, {}, {}, {}, {}
 	side.pick_ents, side.prop_ents, side.next_ent_scan = {}, {}, 0
 	side.cannon_ready_since, side.rope_still_since, side.rope_last_pos, side.mbox_ready_since = nil, nil, nil, nil
-	side.cannon_open, side.cannon_mounted, side.cannon_done, side.globe_done, side.uni_done, side.rope_done = false, false, false, false, false, false
+	side.cannon_open, side.cannon_mounted, side.cannon_done, side.globe_done, side.uni_done, side.rope_done, side.brawl_done = false, false, false, false, false, false, false
 	side.cannon_was_ready, side.cannon_ready_pos, side.cannon_ready_last_t, side.cannon_prev_pos = false, nil, nil, nil
-	side.cannon_click_t, side.cannon_try, side.cannon_tgt, side.cannon_bad, side.cannon_mount_id, side.cannon_mount_since = 0, 0, nil, {}, nil, nil
+	side.cannon_click_t, side.cannon_try, side.cannon_tgt, side.cannon_bad, side.cannon_mount_id, side.cannon_mount_since, side.cannon_diag_logged = 0, 0, nil, {}, nil, nil, false
 	side.uni_open, side.uni_was_ready, side.uni_ready_pos, side.uni_ready_last_t, side.uni_prev_pos = false, false, nil, nil, nil
 	side.uni_bad, side.uni_tgt, side.uni_mount_id, side.uni_mount_since, side.uni_mount_flip = {}, nil, nil, nil, 0
 	side.post_loot_since, side.uni_exit_open_t, side.uni_exit_pos, side.uni_exit_still_t = nil, nil, nil, nil
@@ -13274,12 +13577,11 @@ function sready.has_ready_mod(unit, opts)
 		if NPC.HasModifier(unit, PLATE) then
 			local upos = Entity.GetAbsOrigin(unit)
 			if not upos then return false end
-			if plates.is_old_point(upos, 520) then return false end
-			local start_is_old = run.stage_start_pos and (
-				plates.is_old_point(run.stage_start_pos, 650)
-				or (now() - (run.stage_start_at or 0)) < 2.5
-			)
-			if start_is_old and (upos - run.stage_start_pos):Length2D() < 560 then return false end
+			if plates.is_old_point(upos, 240) then return false end
+			if run.stage_start_pos and (upos - run.stage_start_pos):Length2D() < 180
+				and (now() - (run.stage_start_at or 0)) < 2.0 then
+				return false
+			end
 			return true
 		end
 		return false
@@ -13319,8 +13621,7 @@ function sready.has_ready_mod(unit, opts)
 		if stale_tp then return false end
 	end
 	if opts and opts.globe then
-		-- Mounted on a globe = ready; ignore stale airlock PLATE right after teleport,
-		-- and once the globe curtain/round is open, start buttons are NEVER valid ready states!
+		-- Mounted on a globe = ready; once the globe curtain/round is open, start buttons are NEVER valid ready states!
 		local dash_ab = NPC.GetAbility(unit, "dark_carnival_rolling_globe_mad_dash")
 		if dash_ab and not Ability.IsHidden(dash_ab) and Ability.IsActivated(dash_ab) then
 			return true
@@ -13329,18 +13630,36 @@ function sready.has_ready_mod(unit, opts)
 		if gm:find("globe", 1, true) or gm:find("rolling", 1, true) or gm:find("mount", 1, true) or gm:find("vehicle", 1, true) then
 			return true
 		end
-		if side.globe and side.globe.open then return false end
-		local upos = Entity.GetAbsOrigin(unit)
-		local stale_tp = run.stage_start_pos and upos and (upos - run.stage_start_pos):Length2D() < 260
-			and (now() - (run.stage_start_at or 0)) < 2.5
-		if stale_tp then return false end
+		if side.globe and (side.globe.open or side.globe.mounted_ever) then return false end
+		if NPC.HasModifier(unit, PLATE) then
+			local upos = Entity.GetAbsOrigin(unit)
+			if not upos then return false end
+			if plates.is_old_point(upos, 240) then return false end
+			if run.stage_start_pos and (upos - run.stage_start_pos):Length2D() < 180
+				and (now() - (run.stage_start_at or 0)) < 2.0 then
+				return false
+			end
+			return true
+		end
+		return false
 	end
 	if opts and opts.brawl then
-		-- Ignore a stale airlock pressure_plate_standing carried across the teleport for the first 2.5s
-		local upos = Entity.GetAbsOrigin(unit)
-		local stale_tp = run.stage_start_pos and upos and (upos - run.stage_start_pos):Length2D() < 260
-			and (now() - (run.stage_start_at or 0)) < 2.5
-		if stale_tp then return false end
+		-- Once Brawl fight has started or finished, start buttons are NEVER valid ready states!
+		if run.brawl_done or side.brawl_done or (run.brawl_state and (run.brawl_state.started or run.brawl_state.done)) then
+			return false
+		end
+		-- Same clean logic as Mystery Boxes: only active PLATE outside old backstage airlock buttons counts as ready!
+		if NPC.HasModifier(unit, PLATE) then
+			local upos = Entity.GetAbsOrigin(unit)
+			if not upos then return false end
+			if plates.is_old_point(upos, 240) then return false end
+			if run.stage_start_pos and (upos - run.stage_start_pos):Length2D() < 180
+				and (now() - (run.stage_start_at or 0)) < 2.0 then
+				return false
+			end
+			return true
+		end
+		return false
 	end
 	if not run.in_airlock and not backstage_open() and not (opts and opts.rope) then
 		local upos = Entity.GetAbsOrigin(unit)
@@ -13456,12 +13775,13 @@ function sready.push_pt(out, pt, prio, npc, click, min_sep)
 	-- Reject retired backstage start plates behind walls / closed curtains AND entrance buttons near stage_start_pos!
 	-- In Mystery Box the new 1x4 start buttons sit ~250..450u past the entrance curtain (visible & reachable via GridNav),
 	-- while old airlock plates sit behind the closed curtain (fogged / unreachable / within 240u of old_al_pts).
-	local old_r = sready.mystery_mode
+	local near_room = sready.mystery_mode or sready.brawl_mode or sready.rope_mode or sready.globe_mode
+	local old_r = near_room
 		and (vis and 240 or 750)
 		or (sready.exclude_start and (vis and 560 or 900) or (vis and 420 or 820))
 	if plates.is_old_point(pt, old_r) then return end
 	if sready.exclude_start and run.stage_start_pos then
-		local start_ban = (sready.mystery_mode and vis) and 160 or 560
+		local start_ban = (near_room and vis) and 160 or 560
 		if (pt - run.stage_start_pos):Length2D() < start_ban then return end
 	end
 	local rpos = sready.ref_pos
@@ -13573,35 +13893,78 @@ function sready.find_room_origin(hero, kind)
 		if best_o then return best_o end
 	end
 	if kind == "rope" then
-		local all_props = plates.get_scene_lists()
-		local sx, sy, sz, cnt = 0, 0, 0, 0
-		for _, e in ipairs(all_props) do
-			if Entities.Contains(e) then
-				local m = plates.prop_model(e)
-				if m and m:find("tight_rope", 1, true) then
-					local o = Entity.GetAbsOrigin(e)
-					if (o - pos):Length2D() < 6500 then
-						sx, sy, sz, cnt = sx + o.x, sy + o.y, sz + o.z, cnt + 1
-					end
-				end
-			end
+		-- Only the true logic entity `npc_dota_dark_carnival_tight_rope` (chasm center) is valid for MAP_OFFSETS.rope (-3520x).
+		-- NEVER average visible left-side `tight_rope` props here — subtracting 3520 from that throws targets into the back-left corner wall!
+		if rope.logic and rope.logic ~= false and (rope.logic - pos):Length2D() < 7500 then
+			return rope.logic
 		end
-		if cnt >= 2 then return Vector(sx / cnt, sy / cnt, sz / cnt) end
+		return nil
 	elseif kind == "cannon" then
 		local all_props = plates.get_scene_lists()
 		local sx, sy, sz, cnt = 0, 0, 0, 0
+		local by_m = {}
 		for _, e in ipairs(all_props) do
 			if Entities.Contains(e) then
-				local m = plates.prop_model(e)
-				if m and (m:find("canival_cannon", 1, true) or m:find("cannon/cannon", 1, true)) then
-					local o = Entity.GetAbsOrigin(e)
-					if (o - pos):Length2D() < 5500 then
-						sx, sy, sz, cnt = sx + o.x, sy + o.y, sz + o.z, cnt + 1
+				local o = Entity.GetAbsOrigin(e)
+				if o and (o - pos):Length2D() < 5500 then
+					local m = plates.prop_model(e)
+					if m then
+						if (m:find("canival_cannon", 1, true) or m:find("cannon", 1, true) or m:find("launcher", 1, true))
+							and not m:find("target", 1, true) and not m:find("duck", 1, true)
+							and not m:find("ring", 1, true) and not m:find("balloon", 1, true)
+							and not m:find("dummy", 1, true) and not m:find("gold", 1, true)
+							and not m:find("button", 1, true) and not m:find("plate", 1, true)
+							and not m:find("debris", 1, true) and not m:find("projectile", 1, true) then
+							sx, sy, sz, cnt = sx + o.x, sy + o.y, sz + o.z, cnt + 1
+						else
+							local g = by_m[m]
+							if not g then g = {}; by_m[m] = g end
+							g[#g + 1] = o
+						end
 					end
 				end
 			end
 		end
 		if cnt >= 2 then return Vector(sx / cnt, sy / cnt, sz / cnt) end
+		-- Model-name-agnostic 2x2 elevated square detector (Valve's 4 cannons sit at {±128, ±128}, edge ~256u, r ~181u)
+		for _, g in pairs(by_m) do
+			if #g == 4 then
+				local cx = (g[1].x + g[2].x + g[3].x + g[4].x) * 0.25
+				local cy = (g[1].y + g[2].y + g[3].y + g[4].y) * 0.25
+				local cz = (g[1].z + g[2].z + g[3].z + g[4].z) * 0.25
+				local rmin, rmax, zmin, zmax = math.huge, 0, math.huge, -math.huge
+				for _, p4 in ipairs(g) do
+					local rd = math.sqrt((p4.x - cx) ^ 2 + (p4.y - cy) ^ 2)
+					if rd < rmin then rmin = rd end
+					if rd > rmax then rmax = rd end
+					if p4.z < zmin then zmin = p4.z end
+					if p4.z > zmax then zmax = p4.z end
+				end
+				if (zmax - zmin) <= 40 and rmin >= 140 and rmax <= 230 and rmax <= rmin * 1.20 then
+					local min_edge = math.huge
+					for a = 1, 4 do
+						for b = a + 1, 4 do
+							local ed = (g[a] - g[b]):Length2D()
+							if ed < min_edge then min_edge = ed end
+						end
+					end
+					if min_edge >= 200 and min_edge <= 320 then
+						return Vector(cx, cy, cz)
+					end
+				end
+			end
+		end
+		-- Verified Act 2 Cannonball hill center fallback (-6400, 2048, 512): only accept if within this room & reachable!
+		local known_c = Vector(-6400, 2048, 512)
+		if (known_c - pos):Length2D() < 4600 then
+			for _, off in ipairs(sready.MAP_OFFSETS.cannon.pts) do
+				local pt = Vector(known_c.x + off[1], known_c.y + off[2], off[3])
+				local wp = GridNav.IsTraversable(pt) and pt or spot.snap_walkable(pt, 210)
+				if wp and plates.near_path_ok(pos, wp, 160) then
+					return known_c
+				end
+			end
+		end
 	end
 	return nil
 end
@@ -13723,6 +14086,9 @@ function sready.gather(hero, pos, anchor, opts)
 	local want_cannon = opts and opts.cannon
 	sready.ref_pos = pos
 	sready.mystery_mode = (opts and opts.mystery) == true
+	sready.brawl_mode = (opts and opts.brawl) == true
+	sready.rope_mode = (opts and opts.rope) == true
+	sready.globe_mode = (opts and opts.globe) == true
 	local rope_from_old = (opts and opts.rope) and run.stage_start_pos ~= nil and plates.is_old_point(run.stage_start_pos, 650)
 	sready.exclude_start = (not run.in_airlock) and (not backstage_open()) and ((opts and opts.rope) and rope_from_old or plates.start_is_old())
 	-- Allow multi-tier ramps/staircases out of backstage (GridNav near_path_ok already validates reachability!)
@@ -13811,7 +14177,7 @@ function sready.gather(hero, pos, anchor, opts)
 					end
 				elseif sready.is_button_model(m) and (not strict or saw_signal or #still_peers >= 2) then
 					saw_signal = true
-					local occ = sready.occupied(peers, o, 90)
+					local occ = sready.occupied(peers, o, sready.brawl_mode and 105 or 90)
 					if not occ then
 						local b_prio = 1.5
 						if #ready_peers > 0 then
@@ -13884,11 +14250,13 @@ function sready.gather(hero, pos, anchor, opts)
 	if (opts and (opts.brawl or opts.quad_ok)) or wants("StandOnPressurePlate") then
 		local by_m = {}
 		local q_max_d = (opts and opts.brawl) and 3200 or 4400
-		local q_old_r = sready.exclude_start and 560 or 420
+		local q_near = sready.mystery_mode or sready.brawl_mode or sready.rope_mode or sready.globe_mode
+		local q_old_r = q_near and 240 or (sready.exclude_start and 560 or 420)
+		local q_start_ban = q_near and 160 or 560
 		for _, pr in ipairs(props) do
 			if pr.model and math.abs(pr.pos.z - pos.z) <= 520 and (pr.pos - pos):Length2D() <= q_max_d
 				and GridNav.IsTraversable(pr.pos) and not plates.is_old_point(pr.pos, q_old_r)
-				and not (sready.exclude_start and run.stage_start_pos and (pr.pos - run.stage_start_pos):Length2D() < 560) then
+				and not (sready.exclude_start and run.stage_start_pos and (pr.pos - run.stage_start_pos):Length2D() < q_start_ban) then
 				local g = by_m[pr.model]
 				if not g then g = {}; by_m[pr.model] = g end
 				g[#g + 1] = pr.pos
@@ -13952,16 +14320,17 @@ function sready.gather(hero, pos, anchor, opts)
 		if brawl_o then
 			for _, off in ipairs(sready.MAP_OFFSETS.brawl.pts) do
 				local pt = sready.offset_pt(brawl_o, off, pos.z)
+				if math.abs((pt.z or pos.z) - pos.z) > 120 then pt = Vector(pt.x, pt.y, pos.z) end
 				local best_pd, snap = 180, nil
 				for _, pr in ipairs(props) do
-					if sready.is_button_model(pr.model) and math.abs(pr.pos.z - pt.z) <= 85 then
+					if sready.is_button_model(pr.model) and math.abs(pr.pos.z - pos.z) <= 260 then
 						local pd = (pr.pos - pt):Length2D()
 						if pd < best_pd then best_pd, snap = pd, pr.pos end
 					end
 				end
 				local target = snap or pt
 				local wp = GridNav.IsTraversable(target) and target or spot.snap_walkable(target, 160)
-				if wp and not sready.occupied(peers, wp, 92) then
+				if wp and not sready.occupied(peers, wp, 105) then
 					saw_signal = true
 					sready.push_pt(out, wp, snap and 1.38 or 1.75, nil, false, 80)
 				end
@@ -14029,7 +14398,7 @@ function sready.gather(hero, pos, anchor, opts)
 	-- 2b) Standalone 2x2 / 4-pad C_DynamicProp button cluster near ready allies or grouped team (skipping old entrance!)
 	local _, _, team_c = plates.ally_info(hero)
 	local cl_avoid = sready.exclude_start and run.stage_start_pos or nil
-	local cl_avoid_r = cl_avoid and (sready.mystery_mode and 200 or 680) or nil
+	local cl_avoid_r = cl_avoid and ((sready.mystery_mode or sready.brawl_mode or sready.rope_mode or sready.globe_mode) and 200 or 680) or nil
 	local cluster = plates.find_cluster(hero, (ready_peers[1] and ready_peers[1].pos) or anchor or team_c, 4600, cl_avoid, cl_avoid_r)
 	if #cluster >= 3 then
 		local base_p = (#ready_peers > 0) and 2.3 or (team_c and 3.1 or 3.8)
@@ -14042,13 +14411,16 @@ function sready.gather(hero, pos, anchor, opts)
 	end
 
 	-- 3) Dynamic props near ready peers or the mode's logic anchor (expanded to 1650u for wide arenas)
+	-- Skip arbitrary decorative props on tight-rope so the bot never walks to a random corner prop/pole!
 	local hubs = {}
-	for _, rp in ipairs(ready_peers) do hubs[#hubs + 1] = {pos = rp.pos, p = 2.9} end
-	if anchor then hubs[#hubs + 1] = {pos = anchor, p = 3.6} end
-	if #hubs == 0 then
-		for _, sp in ipairs(still_peers) do hubs[#hubs + 1] = {pos = sp.pos, p = 4.8} end
-		if #hubs == 0 and team_c and (team_c - pos):Length2D() > 450 then
-			hubs[#hubs + 1] = {pos = team_c, p = 5.2}
+	if not (opts and opts.rope) then
+		for _, rp in ipairs(ready_peers) do hubs[#hubs + 1] = {pos = rp.pos, p = 2.9} end
+		if anchor then hubs[#hubs + 1] = {pos = anchor, p = 3.6} end
+		if #hubs == 0 then
+			for _, sp in ipairs(still_peers) do hubs[#hubs + 1] = {pos = sp.pos, p = 4.8} end
+			if #hubs == 0 and team_c and (team_c - pos):Length2D() > 450 then
+				hubs[#hubs + 1] = {pos = team_c, p = 5.2}
+			end
 		end
 	end
 	if #hubs > 0 then
@@ -14068,22 +14440,24 @@ function sready.gather(hero, pos, anchor, opts)
 
 	-- 4) Shared button fallback: ONLY when ready peers aren't spread across individual buttons,
 	-- and ranked last so we never stack on top of a teammate while an empty button exists.
-	if not individual_pads and #ready_peers == 1 then
-		sready.push_pt(out, ready_peers[1].pos, 8.8, nil, false, 70)
-	end
-	if anchor and not sready.occupied(peers, anchor, 88) then
-		sready.push_pt(out, anchor, 5.6, nil, false, 70)
-	end
+	if not (opts and opts.rope) then
+		if not individual_pads and #ready_peers == 1 then
+			sready.push_pt(out, ready_peers[1].pos, 8.8, nil, false, 70)
+		end
+		if anchor and not sready.occupied(peers, anchor, 88) then
+			sready.push_pt(out, anchor, 5.6, nil, false, 70)
+		end
 
-	-- 5) Search ring around ready peer / anchor / stationary peer cluster
-	local center = (ready_peers[1] and ready_peers[1].pos) or anchor or (still_peers[1] and still_peers[1].pos)
-	if center then
-		for _, r in ipairs({180, 300, 440}) do
-			for k = 0, 7 do
-				local ang = k * math.pi / 4
-				local pt = Vector(center.x + math.cos(ang) * r, center.y + math.sin(ang) * r, center.z)
-				if not sready.occupied(peers, pt, 88) then
-					sready.push_pt(out, pt, 7.2 + r / 500, nil, false, 95)
+		-- 5) Search ring around ready peer / anchor / stationary peer cluster
+		local center = (ready_peers[1] and ready_peers[1].pos) or anchor or (still_peers[1] and still_peers[1].pos)
+		if center then
+			for _, r in ipairs({180, 300, 440}) do
+				for k = 0, 7 do
+					local ang = k * math.pi / 4
+					local pt = Vector(center.x + math.cos(ang) * r, center.y + math.sin(ang) * r, center.z)
+					if not sready.occupied(peers, pt, 88) then
+						sready.push_pt(out, pt, 7.2 + r / 500, nil, false, 95)
+					end
 				end
 			end
 		end
@@ -14151,8 +14525,8 @@ function sready.cannon_hill_fallback(hero, pos)
 				and not m:find("debris", 1, true) and not m:find("projectile", 1, true) then
 				local o = Entity.GetAbsOrigin(e)
 				local d = (o - pos):Length2D()
-				if d > 110 and d < 3200 and plates.point_visible(o) ~= false and not plates.is_old_point(o, 500) then
-					local wp = GridNav.IsTraversable(o) and o or spot.snap_walkable(o, 210)
+				if d > 110 and d < 4600 and not plates.is_old_point(o, 240) then
+					local wp = GridNav.IsTraversable(o) and o or spot.snap_walkable(o, 220)
 					if wp then
 						local sc = d - math.max(0, (wp.z or pos.z) - pos.z) * 2.5
 						if sc < best_sc then best, best_sc = wp, sc end
@@ -14167,11 +14541,29 @@ function sready.cannon_hill_fallback(hero, pos)
 			for _, off in ipairs(sready.MAP_OFFSETS.cannon.pts) do
 				local o = sready.offset_pt(room_o, off, pos.z)
 				local d = (o - pos):Length2D()
-				if d > 110 and d < 4600 and not plates.is_old_point(o, 500) then
-					local wp = GridNav.IsTraversable(o) and o or spot.snap_walkable(o, 210)
+				if d > 110 and d < 4800 and not plates.is_old_point(o, 240) then
+					local wp = GridNav.IsTraversable(o) and o or spot.snap_walkable(o, 220)
 					if wp then
 						local sc = d - math.max(0, (wp.z or pos.z) - pos.z) * 2.5
 						if sc < best_sc then best, best_sc = wp, sc end
+					end
+				end
+			end
+		end
+	end
+	-- High-ground climb fallback: even if cannon props aren't matched by name, climb up the nearest reachable elevated hill (dz >= +96u)!
+	if not best then
+		for _, e in ipairs(all_props) do
+			if Entities.Contains(e) then
+				local o = Entity.GetAbsOrigin(e)
+				if o and (o.z or pos.z) >= pos.z + 96 then
+					local d = (o - pos):Length2D()
+					if d > 180 and d < 3800 and not plates.is_old_point(o, 240) then
+						local wp = GridNav.IsTraversable(o) and o or spot.snap_walkable(o, 220)
+						if wp and plates.near_path_ok(pos, wp, 160) then
+							local sc = d - math.max(0, (o.z or pos.z) - pos.z) * 3.0
+							if sc < best_sc then best, best_sc = wp, sc end
+						end
 					end
 				end
 			end
@@ -14222,52 +14614,118 @@ function sready.cannon_mount(hero, only_reachable)
 		end
 		return false
 	end
-	local list = {}
-	local function add_cand(id, npc, o, prio)
-		if is_bad_id(id) or not o then return end
-		local d = (o - pos):Length2D()
-		if d >= 4600 or plates.is_old_point(o, 420) then return end
-		for _, c in ipairs(list) do
-			if (c.pos - o):Length2D() < 95 then return end
+	local function build_list(ignore_bad)
+		local out_l = {}
+		local function add_cand(id, npc, o, prio)
+			if (not ignore_bad and is_bad_id(id)) or not o then return end
+			local d = (o - pos):Length2D()
+			if d >= 4800 or plates.is_old_point(o, 240) then return end
+			for _, c in ipairs(out_l) do
+				if (c.pos - o):Length2D() < 95 then return end
+			end
+			local tk, ct = sready.spot_status(hero, pos, o, allies, 105, 135, 185)
+			if tk then return end
+			local wp = GridNav.IsTraversable(o) and o or spot.snap_walkable(o, 220)
+			if not wp then return end
+			local reach = plates.near_path_ok(pos, wp, 140)
+			out_l[#out_l + 1] = {id = id, npc = npc, pos = o, wp = wp, d = d, reach = reach, taken = tk, contested = ct, prio = prio}
 		end
-		local tk, ct = sready.spot_status(hero, pos, o, allies, 120, 145, 210)
-		if tk then return end
-		local wp = GridNav.IsTraversable(o) and o or spot.snap_walkable(o, 210)
-		if not wp then return end
-		local reach = plates.near_path_ok(pos, wp, 120)
-		list[#list + 1] = {id = id, npc = npc, pos = o, wp = wp, d = d, reach = reach, taken = tk, contested = ct, prio = prio}
-	end
-	local all_props = plates.get_scene_lists()
-	for _, e in ipairs(all_props) do
-		if Entities.Contains(e) then
-			local eid = Entity.GetIndex(e)
-			local m = not is_bad_id(eid) and sready.prop_model(e) or nil
-			if m and (m:find("canival_cannon", 1, true) or m:find("cannon", 1, true) or m:find("launcher", 1, true))
-				and not m:find("target", 1, true) and not m:find("duck", 1, true)
-				and not m:find("ring", 1, true) and not m:find("balloon", 1, true)
-				and not m:find("dummy", 1, true) and not m:find("gold", 1, true)
-				and not m:find("button", 1, true) and not m:find("plate", 1, true)
-				and not m:find("debris", 1, true) and not m:find("projectile", 1, true) then
-				add_cand(eid, nil, Entity.GetAbsOrigin(e), 1)
+		-- 1) Matching cannon props (NO point_visible gate — the hill top is in high-ground fog from below!)
+		local all_props = plates.get_scene_lists()
+		local by_m = {}
+		for _, e in ipairs(all_props) do
+			if Entities.Contains(e) then
+				local eid = Entity.GetIndex(e)
+				local m = (ignore_bad or not is_bad_id(eid)) and sready.prop_model(e) or nil
+				local o = Entity.GetAbsOrigin(e)
+				if m and o and (o - pos):Length2D() < 4800 then
+					if (m:find("canival_cannon", 1, true) or m:find("cannon", 1, true) or m:find("launcher", 1, true))
+						and not m:find("target", 1, true) and not m:find("duck", 1, true)
+						and not m:find("ring", 1, true) and not m:find("balloon", 1, true)
+						and not m:find("dummy", 1, true) and not m:find("gold", 1, true)
+						and not m:find("button", 1, true) and not m:find("plate", 1, true)
+						and not m:find("debris", 1, true) and not m:find("projectile", 1, true) then
+						add_cand(eid, nil, o, 1.0)
+					else
+						local g = by_m[m]
+						if not g then g = {}; by_m[m] = g end
+						g[#g + 1] = {id = eid, pos = o}
+					end
+				end
 			end
 		end
-	end
-	local room_o = sready.find_room_origin(hero, "cannon")
-	if room_o then
-		for i, off in ipairs(sready.MAP_OFFSETS.cannon.pts) do
-			local o = sready.offset_pt(room_o, off, pos.z)
-			add_cand("map_cannon_" .. i, nil, o, 2)
-		end
-	end
-	for _, npc in ipairs(NPCs.GetAll()) do
-		if npc ~= hero and Entity.IsAlive(npc) and not Entity.IsDormant(npc) and not NPC.IsHero(npc) and not plates.is_old_npc(npc) then
-			if scan(npc) and not sready.npc_is_occupied(hero, npc, allies, 145) then
-				add_cand(Entity.GetIndex(npc), npc, Entity.GetAbsOrigin(npc), 3)
+		-- 2) Model-agnostic 2x2 elevated cannon pedestal detector (4 identical props spaced ~256u apart)
+		for _, g in pairs(by_m) do
+			if #g == 4 then
+				local cx = (g[1].pos.x + g[2].pos.x + g[3].pos.x + g[4].pos.x) * 0.25
+				local cy = (g[1].pos.y + g[2].pos.y + g[3].pos.y + g[4].pos.y) * 0.25
+				local rmin, rmax, zmin, zmax = math.huge, 0, math.huge, -math.huge
+				for _, p4 in ipairs(g) do
+					local rd = math.sqrt((p4.pos.x - cx) ^ 2 + (p4.pos.y - cy) ^ 2)
+					if rd < rmin then rmin = rd end
+					if rd > rmax then rmax = rd end
+					if p4.pos.z < zmin then zmin = p4.pos.z end
+					if p4.pos.z > zmax then zmax = p4.pos.z end
+				end
+				if (zmax - zmin) <= 40 and rmin >= 140 and rmax <= 230 and rmax <= rmin * 1.20 then
+					local min_edge = math.huge
+					for a = 1, 4 do
+						for b = a + 1, 4 do
+							local ed = (g[a].pos - g[b].pos):Length2D()
+							if ed < min_edge then min_edge = ed end
+						end
+					end
+					if min_edge >= 200 and min_edge <= 320 then
+						for _, p4 in ipairs(g) do
+							add_cand("sq_cannon_" .. tostring(p4.id), nil, p4.pos, 1.3)
+						end
+					end
+				end
 			end
 		end
+		-- 3) Exact Valve MAP_OFFSETS from room origin (logic entity, cannon props, 2x2 square, or verified hill center)
+		local room_o = sready.find_room_origin(hero, "cannon")
+		if room_o then
+			for i, off in ipairs(sready.MAP_OFFSETS.cannon.pts) do
+				local o = sready.offset_pt(room_o, off, pos.z)
+				add_cand("map_cannon_" .. i, nil, o, 1.8)
+			end
+		end
+		-- 4) Cannon NPCs (if any are networked)
+		for _, npc in ipairs(NPCs.GetAll()) do
+			if npc ~= hero and Entity.IsAlive(npc) and not Entity.IsDormant(npc) and not NPC.IsHero(npc) and not plates.is_old_npc(npc) then
+				if scan(npc) and not sready.npc_is_occupied(hero, npc, allies, 135) then
+					add_cand(Entity.GetIndex(npc), npc, Entity.GetAbsOrigin(npc), 2.5)
+				end
+			end
+		end
+		return out_l
+	end
+	local list = build_list(false)
+	if #list == 0 and next(side.cannon_bad) ~= nil then
+		side.cannon_bad = {}
+		list = build_list(true)
 	end
 	if #list == 0 then
 		side.cannon_tgt = nil
+		if t - (sready.last_mount_nav_clear or 0) >= 1.2 then
+			sready.last_mount_nav_clear = t
+			plates.clear_nav_cache()
+		end
+		if ui.debug:Get() and not side.cannon_diag_logged then
+			side.cannon_diag_logged = true
+			local hi = {}
+			for _, e in ipairs(plates.get_scene_lists()) do
+				if Entities.Contains(e) and #hi < 8 then
+					local o = Entity.GetAbsOrigin(e)
+					local m = sready.prop_model(e)
+					if o and m and (o - pos):Length2D() < 4500 and (o.z or 0) >= (pos.z or 0) + 64 then
+						hi[#hi + 1] = string.format("%s@%.0f,%.0f,%.0f", m:match("([^/\\]+)$") or m, o.x, o.y, o.z)
+					end
+				end
+			end
+			log("cannonball diag: 0 candidates", string.format("me=%.0f,%.0f,%.0f hi=[%s]", pos.x, pos.y, pos.z, table.concat(hi, ",")))
+		end
 		return false
 	end
 	table.sort(list, function(a, b)
@@ -14294,10 +14752,16 @@ function sready.cannon_mount(hero, only_reachable)
 		side.cannon_try = 0
 		side.cannon_mount_id, side.cannon_mount_since = nil, nil
 	end
-	if not best or (only_reachable and not best.reach) then return false end
+	if not best or (only_reachable and not best.reach) then
+		if only_reachable and t - (sready.last_mount_nav_clear or 0) >= 1.2 then
+			sready.last_mount_nav_clear = t
+			plates.clear_nav_cache()
+		end
+		return false
+	end
 	local d_wp = (best.wp - pos):Length2D()
-	if d_wp > 140 and stalled(pos, best.wp, 3.0) then
-		side.cannon_bad[best.id] = t + 8.0
+	if d_wp > 140 and stalled(pos, best.wp, 4.5) then
+		side.cannon_bad[best.id] = t + 7.0
 		side.cannon_tgt, side.cannon_mount_id, side.cannon_mount_since = nil, nil, nil
 		return true
 	end
@@ -14343,8 +14807,10 @@ function sready.cannon_mount(hero, only_reachable)
 			log("cannonball: skipping unresponsive trigger", best.id)
 			return true
 		end
-		if d_wp > 40 then
+		if d_wp > 35 then
 			move_to(best.wp, false)
+		elseif (best.pos - pos):Length2D() > 30 then
+			move_to(best.pos, false)
 		end
 	end
 	return true
@@ -14441,7 +14907,13 @@ function sready.unicycle_mount(hero, only_reachable)
 		side.uni_tgt = best and {npc = best.npc, pos = best.pos, id = best.id} or nil
 		side.uni_mount_id, side.uni_mount_since = nil, nil
 	end
-	if not best or (only_reachable and not best.reach) then return false end
+	if not best or (only_reachable and not best.reach) then
+		if only_reachable and t - (sready.last_mount_nav_clear or 0) >= 1.2 then
+			sready.last_mount_nav_clear = t
+			plates.clear_nav_cache()
+		end
+		return false
+	end
 	local d_wp = (best.wp - pos):Length2D()
 	if d_wp > 140 and stalled(pos, best.wp, 3.0) then
 		side.uni_bad[best.id] = t + 8.0
@@ -14484,8 +14956,10 @@ function sready.unicycle_mount(hero, only_reachable)
 			log("unicycle: skipping unresponsive trigger", best.id)
 			return true
 		end
-		if d_wp > 40 then
+		if d_wp > 35 then
 			move_to(best.wp, false)
+		elseif (best.pos - pos):Length2D() > 30 then
+			move_to(best.pos, false)
 		end
 	end
 	return true
@@ -14570,7 +15044,8 @@ function sready.globe_mount(hero, only_reachable)
 	local g = side.globe
 	g.bad_mounts = g.bad_mounts or {}
 	local allies = sready.mount_allies(hero, {globe = true})
-	-- Also track active ally-controlled ball NPCs (green selection ring = already taken by a teammate!)
+	-- Also track ACTUALLY occupied ball NPCs (moving, rider modifier, or ally hero standing/mounted right on it!).
+	-- NEVER mark a stationary, riderless globe NPC as occupied just because Entity.IsSameTeam(hero, n) is true!
 	local occupied_balls = {}
 	for _, n in ipairs(NPCs.GetAll()) do
 		if n ~= hero and Entity.IsAlive(n) and not Entity.IsDormant(n) and not NPC.IsHero(n) then
@@ -14580,7 +15055,7 @@ function sready.globe_mount(hero, only_reachable)
 					or ln:find("carnival_ball", 1, true) or ln:find("ball", 1, true))
 				and not ln:find("cannon", 1, true) and not ln:find("fireball", 1, true)
 				and not ln:find("snowball", 1, true) and not ln:find("drop", 1, true) then
-				if Entity.IsSameTeam(hero, n) or sready.npc_is_occupied(hero, n, allies, 240) then
+				if sready.npc_is_occupied(hero, n, allies, 155) then
 					local bo = Entity.GetAbsOrigin(n)
 					if bo then occupied_balls[#occupied_balls + 1] = bo end
 				end
@@ -14591,71 +15066,83 @@ function sready.globe_mount(hero, only_reachable)
 		return id ~= nil and g.bad_mounts[id] ~= nil and t < g.bad_mounts[id]
 	end
 	local function eval_taken(pt)
-		local tk, ct = sready.spot_status(hero, pos, pt, allies, 230, 290, 440)
+		local tk, ct = sready.spot_status(hero, pos, pt, allies, 130, 175, 260)
 		if tk then return true, true end
 		for _, bo in ipairs(occupied_balls) do
-			if (bo - pt):Length2D() < 260 then return true, true end
+			if (bo - pt):Length2D() < 165 then return true, true end
 		end
 		return false, ct
 	end
-	local list = {}
-	local function add_cand(id, npc, o, prio, check_dz)
-		if is_bad_id(id) or not o then return end
-		local d = (o - pos):Length2D()
-		if d >= 4600 or plates.is_old_point(o, 240) then return end
-		if check_dz and math.abs((o.z or pos.z) - pos.z) > 320 then return end
-		for _, c in ipairs(list) do
-			if (c.pos - o):Length2D() < 110 then return end
+	local function build_list(ignore_bad)
+		local out_l = {}
+		local function add_cand(id, npc, o, prio, check_dz)
+			if (not ignore_bad and is_bad_id(id)) or not o then return end
+			local d = (o - pos):Length2D()
+			if d >= 4600 or plates.is_old_point(o, 240) then return end
+			if check_dz and math.abs((o.z or pos.z) - pos.z) > 320 then return end
+			for _, c in ipairs(out_l) do
+				if (c.pos - o):Length2D() < 110 then return end
+			end
+			local wp = GridNav.IsTraversable(o) and o or spot.snap_walkable(o, 180)
+			if not wp then return end
+			local tk, ct = eval_taken(o)
+			if tk then return end
+			local reach = plates.near_path_ok(pos, wp, 140)
+			out_l[#out_l + 1] = {id = id, npc = npc, pos = o, wp = wp, d = d, reach = reach, taken = tk, contested = ct, prio = prio}
 		end
-		local wp = GridNav.IsTraversable(o) and o or spot.snap_walkable(o, 180)
-		if not wp then return end
-		local tk, ct = eval_taken(o)
-		if tk then return end
-		local reach = plates.near_path_ok(pos, wp, 140)
-		list[#list + 1] = {id = id, npc = npc, pos = o, wp = wp, d = d, reach = reach, taken = tk, contested = ct, prio = prio}
-	end
-	-- 1) Untouched static carnival_ball props FIRST (free balls have green overhead arrows, NO ally selection ring!)
-	local all_props = plates.get_scene_lists()
-	for _, e in ipairs(all_props) do
-		if Entities.Contains(e) then
-			local eid = Entity.GetIndex(e)
-			local m = not is_bad_id(eid) and sready.prop_model(e) or nil
-			if m and (m:find("carnival_ball", 1, true) or m:find("rolling_globe", 1, true) or m:find("globe", 1, true))
-				and not m:find("target", 1, true) and not m:find("cannon", 1, true)
-				and not m:find("debris", 1, true) and not m:find("projectile", 1, true)
-				and not m:find("dummy", 1, true) and not m:find("button", 1, true) and not m:find("plate", 1, true) then
-				add_cand(eid, nil, Entity.GetAbsOrigin(e), 1, true)
+		-- 1) Untouched static carnival_ball props FIRST (free balls have green overhead arrows, NO ally selection ring!)
+		local all_props = plates.get_scene_lists()
+		for _, e in ipairs(all_props) do
+			if Entities.Contains(e) then
+				local eid = Entity.GetIndex(e)
+				local m = (ignore_bad or not is_bad_id(eid)) and sready.prop_model(e) or nil
+				if m and (m:find("carnival_ball", 1, true) or m:find("rolling_globe", 1, true) or m:find("globe", 1, true))
+					and not m:find("target", 1, true) and not m:find("cannon", 1, true)
+					and not m:find("debris", 1, true) and not m:find("projectile", 1, true)
+					and not m:find("dummy", 1, true) and not m:find("button", 1, true) and not m:find("plate", 1, true) then
+					add_cand(eid, nil, Entity.GetAbsOrigin(e), 1, true)
+				end
 			end
 		end
-	end
-	-- 2) Exact Valve MAP_OFFSETS start triggers (covers fogged free balls across the arena!)
-	local room_o = sready.find_room_origin(hero, "globe")
-	if room_o then
-		for i, off in ipairs(sready.MAP_OFFSETS.globe.pts) do
-			local o = sready.offset_pt(room_o, off, pos.z)
-			add_cand("map_globe_" .. i, nil, o, 2, false)
-		end
-	end
-	-- 3) Non-ally, stationary, unoccupied NPC fallback only (NEVER ally-owned mounted balls!)
-	for _, n in ipairs(NPCs.GetAll()) do
-		if n ~= hero and Entity.IsAlive(n) and not Entity.IsDormant(n) and not NPC.IsHero(n)
-			and not Entity.IsSameTeam(hero, n) and not plates.is_old_npc(n) then
-			local ln = (NPC.GetUnitName(n) or ""):lower()
-			local skip_n = ln == "npc_dota_dark_carnival_rolling_globe"
-				or ln:find("thinker", 1, true) or ln:find("target", 1, true) or ln:find("cannon", 1, true)
-				or ln:find("fireball", 1, true) or ln:find("snowball", 1, true) or ln:find("bone_ball", 1, true)
-				or ln:find("bomb", 1, true) or ln:find("drop", 1, true) or ln:find("pickup", 1, true)
-				or ln:find("button", 1, true) or ln:find("plate", 1, true) or ln:find("dummy", 1, true)
-			local ok_m = not skip_n and (ln:find("rolling_globe", 1, true) ~= nil or ln:find("globe", 1, true) ~= nil
-				or ln:find("carnival_ball", 1, true) ~= nil or ln:find("balloon", 1, true) ~= nil
-				or ln:find("sphere", 1, true) ~= nil or ln:find("ball", 1, true) ~= nil)
-			if ok_m and not sready.npc_is_occupied(hero, n, allies, 240) then
-				add_cand(Entity.GetIndex(n), n, Entity.GetAbsOrigin(n), 3, true)
+		-- 2) Exact Valve MAP_OFFSETS start triggers (covers fogged free balls across the arena!)
+		local room_o = sready.find_room_origin(hero, "globe")
+		if room_o then
+			for i, off in ipairs(sready.MAP_OFFSETS.globe.pts) do
+				local o = sready.offset_pt(room_o, off, pos.z)
+				add_cand("map_globe_" .. i, nil, o, 2, false)
 			end
 		end
+		-- 3) Stationary, unoccupied globe NPC fallback (regardless of team — free mounts can spawn on TEAM_GOODGUYS!)
+		for _, n in ipairs(NPCs.GetAll()) do
+			if n ~= hero and Entity.IsAlive(n) and not Entity.IsDormant(n) and not NPC.IsHero(n)
+				and not plates.is_old_npc(n) then
+				local ln = (NPC.GetUnitName(n) or ""):lower()
+				local skip_n = ln == "npc_dota_dark_carnival_rolling_globe"
+					or ln:find("thinker", 1, true) or ln:find("target", 1, true) or ln:find("cannon", 1, true)
+					or ln:find("fireball", 1, true) or ln:find("snowball", 1, true) or ln:find("bone_ball", 1, true)
+					or ln:find("bomb", 1, true) or ln:find("drop", 1, true) or ln:find("pickup", 1, true)
+					or ln:find("button", 1, true) or ln:find("plate", 1, true) or ln:find("dummy", 1, true)
+				local ok_m = not skip_n and (ln:find("rolling_globe", 1, true) ~= nil or ln:find("globe", 1, true) ~= nil
+					or ln:find("carnival_ball", 1, true) ~= nil or ln:find("balloon", 1, true) ~= nil
+					or ln:find("sphere", 1, true) ~= nil or ln:find("ball", 1, true) ~= nil)
+				if ok_m and not sready.npc_is_occupied(hero, n, allies, 155) then
+					add_cand(Entity.GetIndex(n), n, Entity.GetAbsOrigin(n), 3, true)
+				end
+			end
+		end
+		return out_l
+	end
+	local list = build_list(false)
+	if #list == 0 and next(g.bad_mounts) ~= nil then
+		g.bad_mounts = {}
+		list = build_list(true)
 	end
 	if #list == 0 then
 		g.tgt = nil
+		if t - (g.last_nav_clear or 0) >= 1.2 then
+			g.last_nav_clear = t
+			plates.clear_nav_cache()
+		end
 		return false
 	end
 	table.sort(list, function(a, b)
@@ -14681,7 +15168,13 @@ function sready.globe_mount(hero, only_reachable)
 		g.tgt = best and {npc = best.npc, pos = best.pos, id = best.id} or nil
 		g.mount_id, g.mount_since = nil, nil
 	end
-	if not best or (only_reachable and not best.reach) then return false end
+	if not best or (only_reachable and not best.reach) then
+		if only_reachable and t - (sready.last_mount_nav_clear or 0) >= 1.2 then
+			sready.last_mount_nav_clear = t
+			plates.clear_nav_cache()
+		end
+		return false
+	end
 	local d_wp = (best.wp - pos):Length2D()
 	if d_wp > 140 and stalled(pos, best.wp, 3.0) then
 		g.bad_mounts[best.id] = t + 8.0
@@ -14705,9 +15198,9 @@ function sready.globe_mount(hero, only_reachable)
 			if t >= (g.mount_flip or 0) then
 				g.mount_flip = t + 0.70
 				run.last_move = nil
-				order(ORDER.DOTA_UNIT_ORDER_ATTACK_TARGET, best.npc, nil, nil, true)
+				order(Entity.IsSameTeam(hero, best.npc) and ORDER.DOTA_UNIT_ORDER_MOVE_TO_TARGET or ORDER.DOTA_UNIT_ORDER_ATTACK_TARGET, best.npc, nil, nil, true)
 			else
-				move_to(best.wp, false)
+				move_to(best.pos, false)
 			end
 		end
 		return true
@@ -14724,65 +15217,207 @@ function sready.globe_mount(hero, only_reachable)
 			log("globe: skipping unresponsive trigger", best.id)
 			return true
 		end
-		if d_wp > 40 then
+		if d_wp > 35 then
 			move_to(best.wp, false)
+		elseif (best.pos - pos):Length2D() > 30 then
+			move_to(best.pos, false)
 		end
 	end
 	return true
 end
 
--- Post-curtain Tightrope entry fallback: walk onto the nearest free reachable tightrope launch trigger (entry only).
+-- Tightrope entry: walk onto the nearest FREE reachable tightrope launch pad (entry only; Umbrella owns the walk).
+-- Checks verified MAP_OFFSETS, visible button props / glowing pads, rope NPCs, ally lane extrapolation, and near rope props.
 function sready.rope_mount(hero)
 	local pos = Entity.GetAbsOrigin(hero)
 	local t = now()
 	rope.bad_ents = rope.bad_ents or {}
 	local allies = sready.mount_allies(hero, {rope = true})
+	-- Track allies already walking across a tightrope lane (they move >110u east over the chasm,
+	-- so proximity alone would stop seeing that lane as occupied!).
+	local walking_allies, ready_allies = {}, {}
+	for _, a in ipairs(allies) do
+		if NPC.HasModifier(a.unit, ROPE_WALKING) then
+			walking_allies[#walking_allies + 1] = a
+		elseif NPC.HasModifier(a.unit, ROPE_READY) then
+			ready_allies[#ready_allies + 1] = a
+		end
+	end
+	local function lane_occupied(o)
+		for _, wa in ipairs(walking_allies) do
+			if math.abs(wa.pos.y - o.y) < 88 and wa.pos.x >= o.x - 160 then
+				return true
+			end
+		end
+		return false
+	end
 	local function is_bad_id(id)
 		return id ~= nil and rope.bad_ents[id] ~= nil and t < rope.bad_ents[id]
 	end
-	local list = {}
-	local function add_cand(id, npc, o, prio, check_dz)
-		if is_bad_id(id) or not o then return end
-		local d = (o - pos):Length2D()
-		if d >= 3800 or plates.is_old_point(o, 260) then return end
-		if check_dz and math.abs((o.z or pos.z) - pos.z) > 220 then return end
-		for _, c in ipairs(list) do
-			if (c.pos - o):Length2D() < 95 then return end
-		end
-		local tk, ct = sready.spot_status(hero, pos, o, allies, 90, 110, 155)
-		if tk then return end
-		local wp = GridNav.IsTraversable(o) and o or spot.snap_walkable(o, 180)
-		if not wp then return end
-		local reach = plates.near_path_ok(pos, wp, 120)
-		if not reach then return end
-		list[#list + 1] = {id = id, npc = npc, pos = o, wp = wp, d = d, reach = reach, taken = tk, contested = ct, prio = prio}
-	end
-	local room_o = sready.find_room_origin(hero, "rope")
-	if room_o then
-		for i, off in ipairs(sready.MAP_OFFSETS.rope.pts) do
-			local o = sready.offset_pt(room_o, off, pos.z)
-			add_cand("map_rope_" .. i, nil, o, 1, false)
-		end
-	end
-	for _, n in ipairs(NPCs.GetAll()) do
-		if n ~= hero and Entity.IsAlive(n) and not Entity.IsDormant(n) and not NPC.IsHero(n) and not plates.is_old_npc(n) then
-			local ln = (NPC.GetUnitName(n) or ""):lower()
-			if ln ~= "npc_dota_dark_carnival_tight_rope"
-				and not ln:find("dagger", 1, true) and not ln:find("thinker", 1, true)
-				and not ln:find("target", 1, true) and not ln:find("dummy", 1, true)
-				and (ln:find("tight_rope", 1, true) or ln:find("rope", 1, true))
-				and not sready.npc_is_occupied(hero, n, allies, 110) then
-				add_cand(Entity.GetIndex(n), n, Entity.GetAbsOrigin(n), 2, true)
+	local all_props = plates.get_scene_lists()
+	local btn_props, rope_props = {}, {}
+	for _, e in ipairs(all_props) do
+		if Entities.Contains(e) then
+			local m = plates.prop_model(e)
+			if m then
+				local o = Entity.GetAbsOrigin(e)
+				if o and (o - pos):Length2D() < 2600 then
+					if plates.is_button_model(m) then
+						btn_props[#btn_props + 1] = o
+					elseif m:find("tight_rope", 1, true) then
+						rope_props[#rope_props + 1] = o
+					end
+				end
 			end
 		end
 	end
+
+	local function build_list(ignore_bad)
+		local list = {}
+		local function add_cand(id, npc, o, prio, check_dz)
+			if (not ignore_bad and is_bad_id(id)) or not o then return end
+			local d = (o - pos):Length2D()
+			if d >= 3200 or plates.is_old_point(o, 240) then return end
+			if run.stage_start_pos and (o - run.stage_start_pos):Length2D() < 160
+				and (t - (run.stage_start_at or 0)) < 2.0 then
+				return
+			end
+			if check_dz and math.abs((o.z or pos.z) - pos.z) > 220 then return end
+			for _, c in ipairs(list) do
+				if (c.pos - o):Length2D() < 95 then return end
+			end
+			if lane_occupied(o) then return end
+			local tk, ct = sready.spot_status(hero, pos, o, allies, 90, 110, 155)
+			if tk then return end
+			local wp = GridNav.IsTraversable(o) and o or spot.snap_walkable(o, 180)
+			if not wp then return end
+			local reach = plates.near_path_ok(pos, wp, 120)
+			if not reach then return end
+			list[#list + 1] = {id = id, npc = npc, pos = o, wp = wp, d = d, reach = reach, taken = tk, contested = ct, prio = prio}
+		end
+
+		-- 1) Exact Valve MAP_OFFSETS from verified `npc_dota_dark_carnival_tight_rope` center entity
+		local room_o = sready.find_room_origin(hero, "rope")
+		if room_o then
+			for i, off in ipairs(sready.MAP_OFFSETS.rope.pts) do
+				local pt = sready.offset_pt(room_o, off, pos.z)
+				local best_pd, snap = 160, nil
+				for _, bo in ipairs(btn_props) do
+					if math.abs((bo.z or pos.z) - pos.z) <= 180 then
+						local pd = (bo - pt):Length2D()
+						if pd < best_pd then best_pd, snap = pd, bo end
+					end
+				end
+				add_cand("map_rope_" .. i, nil, snap or pt, 1.0, false)
+			end
+		end
+
+		-- 2) Particle-tracked glowing start pads + visible C_DynamicProp start buttons
+		-- (skip pre-curtain PLATE buttons if curtain already opened from them!)
+		side.prune_fx(t)
+		for idx_p, pd in pairs(side.pads) do
+			if pd.pos and plates.point_visible(pd.pos) ~= false
+				and (not rope.pre_curtain_pos or (pd.pos - rope.pre_curtain_pos):Length2D() > 420) then
+				add_cand("pad_fx_" .. tostring(idx_p), nil, pd.pos, 1.3, true)
+			end
+		end
+		for bi, bo in ipairs(btn_props) do
+			if plates.point_visible(bo) ~= false
+				and (not rope.pre_curtain_pos or (bo - rope.pre_curtain_pos):Length2D() > 420) then
+				add_cand("btn_prop_" .. bi, nil, bo, 1.5, true)
+			end
+		end
+
+		-- 3) Tightrope launch NPCs (if any are networked)
+		for _, n in ipairs(NPCs.GetAll()) do
+			if n ~= hero and Entity.IsAlive(n) and not Entity.IsDormant(n) and not NPC.IsHero(n) and not plates.is_old_npc(n) then
+				local ln = (NPC.GetUnitName(n) or ""):lower()
+				if ln ~= "npc_dota_dark_carnival_tight_rope"
+					and not ln:find("dagger", 1, true) and not ln:find("thinker", 1, true)
+					and not ln:find("target", 1, true) and not ln:find("dummy", 1, true)
+					and (ln:find("tight_rope", 1, true) or ln:find("rope", 1, true))
+					and not sready.npc_is_occupied(hero, n, allies, 110) then
+					add_cand(Entity.GetIndex(n), n, Entity.GetAbsOrigin(n), 1.8, true)
+				end
+			end
+		end
+
+		-- 4) Ally lane extrapolation (4 parallel tightropes spaced ~195u apart in Y along the chasm launch edge)
+		local ref_allies = (#ready_allies > 0) and ready_allies or walking_allies
+		if #ref_allies > 0 then
+			local launch_x = nil
+			if #ready_allies > 0 then
+				launch_x = ready_allies[1].pos.x
+			elseif rope.ready_pos then
+				launch_x = rope.ready_pos.x
+			else
+				-- Scan east (+X) from hero to find the chasm launch edge
+				local ay0 = ref_allies[1].pos.y
+				for dx = 0, 1200, 48 do
+					local probe = Vector(pos.x + dx, ay0, pos.z)
+					if GridNav.IsTraversable(probe) then
+						launch_x = probe.x
+					elseif launch_x then
+						break
+					end
+				end
+			end
+			if launch_x then
+				for ai, ra in ipairs(ref_allies) do
+					for _, k in ipairs({-3, -2, -1, 1, 2, 3}) do
+						local cy = ra.pos.y + k * 195
+						local cand = Vector(launch_x, cy, pos.z)
+						-- Only accept real chasm-edge launch pads (walkable here, chasm 180u to the east)
+						if GridNav.IsTraversable(cand) and not GridNav.IsTraversable(Vector(cand.x + 180, cy, pos.z)) then
+							add_cand("lane_" .. ai .. "_" .. k, nil, cand, 2.1, false)
+						end
+					end
+				end
+			end
+		end
+
+		-- 5) Near-side tight_rope C_DynamicProp anchor positions (actual position snapped to ledge — NEVER minus 3520!)
+		for ri, ro in ipairs(rope_props) do
+			if (ro - pos):Length2D() < 2200 then
+				add_cand("rope_prop_" .. ri, nil, ro, 2.5, true)
+			end
+		end
+
+		-- 5c) Per-lane TightRope ability entities (`C_DOTA_Ability_DarkCarnival_TightRope_Jump` / `..._Shield`):
+		-- the [bdump] entity survey showed these sitting on the launch ledges (x~5643, y~737/1122/1300).
+		-- They are the actual per-lane buttons: the bot never stepped on the free one and stood
+		-- ~2s "searching" at the mid curtain. Treat their positions as mount pads.
+		for _, e in ipairs(Entities.GetAll()) do
+			if e ~= hero then
+				local okc, cn = pcall(Entity.GetClassName, e)
+				local cls = okc and cn and cn:lower() or ""
+				if cls:find("tight_rope", 1, true) then
+					local ok_o, o = pcall(Entity.GetAbsOrigin, e)
+					if ok_o and o and (o - pos):Length2D() < 2400 then
+						add_cand("rope_ab_" .. tostring(Entity.GetIndex(e)), nil, o, 1.45, true)
+					end
+				end
+			end
+		end
+		return list
+	end
+
+	local list = build_list(false)
+	if #list == 0 and next(rope.bad_ents) ~= nil then
+		rope.bad_ents = {}
+		list = build_list(true)
+	end
 	if #list == 0 then
 		rope.tgt = nil
+		if t - (rope.last_nav_clear or 0) >= 1.2 then
+			rope.last_nav_clear = t
+			plates.clear_nav_cache()
+		end
 		return false
 	end
 	table.sort(list, function(a, b)
 		if a.contested ~= b.contested then return not a.contested end
-		if a.prio ~= b.prio then return a.prio < b.prio end
+		if math.abs(a.prio - b.prio) > 0.05 then return a.prio < b.prio end
 		return a.d < b.d
 	end)
 	local best = nil
@@ -14843,8 +15478,11 @@ function sready.rope_mount(hero)
 			rope.tgt, rope.mount_id, rope.mount_since = nil, nil, nil
 			return true
 		end
-		if d_wp > 40 then
+		if d_wp > 35 then
 			move_to(best.wp, false)
+		elseif (best.pos - pos):Length2D() > 30 then
+			-- Nudge onto exact launch trigger center when snap_walkable stopped slightly short of the pad
+			move_to(best.pos, false)
 		end
 	end
 	return true
@@ -14967,6 +15605,36 @@ function sready.holdout_plate_step(hero)
 	local square = find_square(strict_btns)
 	if not square and #any_btns >= 4 then
 		square = find_square(any_btns)
+	end
+	-- Model-agnostic fallback (user report: "не детектит штуки куда встать", bot stood in the center of
+	-- the 4-button square in stage 3-3 instead of stepping ONTO a button). Any flat traversable
+	-- C_DynamicProps in a tight 2x2 grid around the room reference is a valid candidate set.
+	if not square then
+		local ref2 = hlogic and Entity.GetAbsOrigin(hlogic) or pos
+		local raw = {}
+		for _, e in ipairs(all_props) do
+			if Entities.Contains(e) then
+				local o = Entity.GetAbsOrigin(e)
+				if o and (o - ref2):Length2D() <= 850 and math.abs((o.z or ref2.z) - ref2.z) <= 60 then
+					local wp = GridNav.IsTraversable(o) and o or (spot.snap_walkable and spot.snap_walkable(o, 40))
+					if wp then raw[#raw + 1] = o end
+				end
+			end
+		end
+		-- keep the tightest candidate set around the reference so find_square's 2x2 geometry test stays meaningful
+		if #raw > 14 then
+			table.sort(raw, function(a, b) return (a - ref2):Length2D() < (b - ref2):Length2D() end)
+			local trimmed = {}
+			for i = 1, 14 do trimmed[i] = raw[i] end
+			raw = trimmed
+		end
+		if #raw >= 4 then
+			local sq = find_square(raw)
+			if sq then
+				square = sq
+				log("holdout: 2x2 button square found via model-agnostic fallback")
+			end
+		end
 	end
 
 	if not square then
@@ -15217,8 +15885,8 @@ function sready.step(hero, label, anchor, opts)
 	if sready.cur then
 		local cur = sready.cur
 		local d = (cur.pos - pos):Length2D()
-		local cur_peers = sready.update_peers(hero, t)
-		local taken = (cur.prio < 8.5) and sready.occupied(cur_peers, cur.pos, 96)
+		local cur_peers = sready.update_peers(hero, t, opts)
+		local taken = (cur.prio < 8.5) and sready.occupied(cur_peers, cur.pos, (opts and opts.brawl) and 105 or 96)
 		if d < 52 then
 			sready.arrived = sready.arrived or t
 			if cur.click and not sready.clicked and cur.npc and Entity.IsEntity(cur.npc) and Entity.IsAlive(cur.npc) and t - sready.arrived > 0.45 then
@@ -15293,10 +15961,15 @@ function sready.advance_into_room(hero, label, opts)
 	local start_p = (not run.in_airlock and not backstage_open() and ((opts and opts.rope) and rope_from_old or plates.start_is_old())) and run.stage_start_pos or nil
 	local my_from_start = start_p and (pos - start_p):Length2D() or 0
 	local is_mys = opts and opts.mystery
+	local is_brawl = opts and opts.brawl
+	local is_rope = opts and opts.rope
+	local is_globe = opts and opts.globe
+	local is_cannon = opts and opts.cannon
+	local is_near = is_mys or is_brawl or is_rope or is_globe or is_cannon
 	local function is_old(pt)
 		if not pt then return true end
-		if start_p and (pt - start_p):Length2D() < (is_mys and 180 or 560) then return true end
-		if plates.is_old_point and plates.is_old_point(pt, is_mys and 240 or (start_p and 520 or 320)) then return true end
+		if start_p and (pt - start_p):Length2D() < (is_near and 180 or 560) then return true end
+		if plates.is_old_point and plates.is_old_point(pt, is_near and 240 or (start_p and 520 or 320)) then return true end
 		return false
 	end
 	local dest = nil
@@ -15349,9 +16022,15 @@ function sready.advance_into_room(hero, label, opts)
 			end
 			if not mys_ctr and bn >= 2 then mys_ctr = Vector(bx / bn, by / bn, bz / bn) end
 		end
+		local brawl_ctr = is_brawl and sready.find_room_origin(hero, "brawl") or nil
+		local globe_ctr = is_globe and sready.find_room_origin(hero, "globe") or nil
+		local cannon_ctr = is_cannon and sready.find_room_origin(hero, "cannon") or nil
 		local cands = {
 			opts and opts.fallback_pos,
 			mys_ctr,
+			brawl_ctr,
+			globe_ctr,
+			cannon_ctr,
 			hint_spot(hero),
 			run.arrow,
 			spot.arena_center and spot.arena_center(hero, pos),
@@ -15369,7 +16048,8 @@ function sready.advance_into_room(hero, label, opts)
 		return true
 	end
 	-- 4) Last resort when standing right at the entrance doorway with fog ahead: step along the deepest open ray into the room
-	if start_p and my_from_start < 650 then
+	-- NEVER run the 780u longest-ray probe on Balance Act (narrow vertical ledge: longest ray points straight into a corner wall!).
+	if not is_rope and ((not start_p) or my_from_start < 650) then
 		local best_ray, best_reach = nil, 240
 		for k = 0, 11 do
 			local ang = k * (math.pi / 6)
@@ -15427,8 +16107,9 @@ local function rope_setup(hero, pos, is_ready)
 	local room_o = sready.find_room_origin(hero, "rope")
 	local entry_anchor = room_o and sready.offset_pt(room_o, {-3520, 0, 0}, pos.z) or nil
 	local anchor = entry_anchor or (rope.logic and rope_pad_offset and (rope.logic + rope_pad_offset)) or nil
-	if sready.step(hero, "balance act", anchor, {rope = true, quad_ok = true}) then return true end
+	-- Prefer direct free-tightrope mount (handles exact offsets, visible pads, ally lanes & chasm edge with zero corner wandering!)
 	if sready.rope_mount(hero) then return true end
+	if sready.step(hero, "balance act", anchor, {rope = true, strict = true, quad_ok = true}) then return true end
 	if sready.advance_into_room(hero, "balance act", {rope = true, fallback_pos = anchor}) then return true end
 	set_task("sideshow", "balance act")
 	return true
@@ -15510,15 +16191,87 @@ function side.detect_kind(hero)
 	return nil
 end
 
+-- Debug survey while inside a minigame (gated by the "Debug" UI toggle, ~5s throttle):
+-- writes everything we know about the room to the log so it can be pasted back into chat.
+-- One hero line + every entity within 3800u with class/unit/model/mods/pos. Entry-only, read-only.
+local function sideshow_dump(hero, kind)
+	local t = now()
+	if side.dump_force then side.dump_force = false elseif t < (side.dump_next or 0) then return end
+	side.dump_next = t + 5.0
+	local pos = Entity.GetAbsOrigin(hero)
+	local round_txt, phase_txt = "?", "?"
+	if run.gamemode and Entities.Contains(run.gamemode) then
+		local rn = Entity.GetField(run.gamemode, "m_nCurrentRoundNumber")
+		if type(rn) == "number" then round_txt = tostring(rn) end
+		local left = Entity.GetField(run.gamemode, "m_nPhaseTimeLeft")
+		if type(left) == "number" then phase_txt = tostring(left) end
+	end
+	Log.Write(string.format("[dump] %s enc=%s round=%s phase=%s pos=(%.0f,%.0f,%.0f)", tostring(kind), tostring(run.encounter), round_txt, phase_txt, pos.x, pos.y, pos.z or 0))
+	local hmods = {}
+	for _, m in ipairs(NPC.GetModifiers(hero) or {}) do
+		local ok_mn, mn = pcall(Modifier.GetName, m)
+		mn = ok_mn and mn and tostring(mn) or ""
+		if mn ~= "" then hmods[#hmods + 1] = mn end
+	end
+	Log.Write("[dump] hero mods=" .. (#hmods > 0 and table.concat(hmods, ",") or "(none)"))
+	local entries = {}
+	for _, e in ipairs(Entities.GetAll()) do
+		if e ~= hero then
+			local ok_o, o = pcall(Entity.GetAbsOrigin, e)
+			if ok_o and o then
+				local d = (o - pos):Length2D()
+				if d <= 3800 then
+					local ok_cn, cn = pcall(Entity.GetClassName, e)
+					cn = ok_cn and cn and tostring(cn) or "?"
+					local ok_n, un = pcall(NPC.GetUnitName, e)
+					un = (ok_n and un and tostring(un)) or ""
+					local mdl = ""
+					if Entity.GetModelName then
+						local ok_m, mm = pcall(Entity.GetModelName, e)
+						mdl = (ok_m and mm and tostring(mm)) or ""
+					end
+					local mods = ""
+					local ok_ms, ms = pcall(NPC.GetModifiers, e)
+					if ok_ms and ms then
+						local mout = {}
+						for _, m in ipairs(ms) do
+							local ok_mn, mn = pcall(Modifier.GetName, m)
+							mn = ok_mn and mn and tostring(mn) or ""
+							if mn ~= "" then mout[#mout + 1] = mn end
+						end
+						mods = table.concat(mout, ",")
+					end
+					local line = string.format("%s d=%.0f pos=(%.0f,%.0f,%.0f) unit=%s model=%s mods=%s",
+						cn, d, o.x, o.y, o.z or 0, un:sub(1, 64), mdl:sub(1, 90), mods:sub(1, 220))
+					entries[#entries + 1] = {d = d, s = line}
+				end
+			end
+		end
+	end
+	table.sort(entries, function(a, b) return a.d < b.d end)
+	local maxn = 60
+	for i = 1, math.min(#entries, maxn) do
+		Log.Write(string.format("[dump] %d. %s", i, entries[i].s))
+	end
+	if #entries > maxn then Log.Write(string.format("[dump] ... and %d more entities (truncated)", #entries - maxn)) end
+	Log.Write(string.format("[dump] --- end of %s survey ---", tostring(kind)))
+end
+
 local function sideshow_step(hero, forced_kind)
 	scan_field(hero)
 	local t = now()
 	local name = run.encounter or ""
 	local kind = forced_kind or side.detect_kind(hero)
 	if not kind then return false end
+	-- No dump unless the "Debug Log" switch is on (plain build: no console spam)
+	if ui.debug and ui.debug:Get() then sideshow_dump(hero, kind) end
 
 	if kind == "cannon" then
 		local pos = Entity.GetAbsOrigin(hero)
+		if side.cannon_done then
+			if backstage_open() and sready.post_round_loot(hero, pos) then return true end
+			return false
+		end
 		local spell = NPC.GetAbility(hero, "dark_carnival_hero_cannonball_fire")
 			or side.find_ability_matching(hero, {"cannonball_fire", "cannon_fire"})
 		local spell_active = spell ~= nil and not Ability.IsHidden(spell) and Ability.IsActivated(spell)
@@ -15557,7 +16310,7 @@ local function sideshow_step(hero, forced_kind)
 		-- 3) No pressure_trigger buttons exist in Cannonball: go straight to a FREE cannon on the hill!
 		if sready.cannon_mount(hero) then return true end
 		if sready.cannon_hill_fallback(hero, pos) then return true end
-		if sready.advance_into_room(hero, "cannonball", {cannon = true}) then return true end
+		if sready.advance_into_room(hero, "cannonball", {cannon = true, fallback_pos = sready.find_room_origin(hero, "cannon")}) then return true end
 		set_task("sideshow", "cannonball: to cannons")
 		return true
 
@@ -15630,11 +16383,17 @@ local function sideshow_step(hero, forced_kind)
 
 	elseif kind == "globe" then
 		-- Umbrella's Rolling Globe Helper plays the globe run: the bot handles ONLY entry (mounting a free
-		-- globe directly), yields 100% while mounted, and exits once backstage opens!
+		-- globe directly), yields 100% while mounted, and exits once backstage opens (never re-mounting once done)!
 		local pos = Entity.GetAbsOrigin(hero)
 		local g = side.globe
+		local open_g = backstage_open()
+		if side.globe_done then
+			if open_g and sready.post_round_loot(hero, pos) then return true end
+			return false
+		end
 		local dash_ab = NPC.GetAbility(hero, "dark_carnival_rolling_globe_mad_dash")
-		local has_mount_mod = dash_ab ~= nil and not Ability.IsHidden(dash_ab) and Ability.IsActivated(dash_ab)
+		local dash_live = dash_ab ~= nil and not Ability.IsHidden(dash_ab) and Ability.IsActivated(dash_ab)
+		local has_mount_mod = dash_live
 		if not has_mount_mod then
 			for _, m in ipairs(NPC.GetModifiers(hero) or {}) do
 				local mn = (Modifier.GetName(m) or ""):lower()
@@ -15651,25 +16410,76 @@ local function sideshow_step(hero, forced_kind)
 				end
 			end
 		end
-		-- 1) Round is OVER: grab nearby post-round coins/drops first, then hand straight back to stage_step!
-		if backstage_open() and not has_mount_mod then
-			if sready.post_round_loot(hero, pos) then return true end
+		local cur_left = phase_left()
+		if has_mount_mod and cur_left ~= nil and cur_left > 0 then
+			g.min_left = g.min_left and math.min(g.min_left, cur_left) or cur_left
+		end
+		-- 1) Round is OVER (backstage open or dismounted at timer 0): grab nearby coins, lock globe_done, and exit!
+		local dismounted_end = g.mounted_ever and not has_mount_mod
+			and (open_g or (cur_left == 0 and g.min_left ~= nil and g.min_left <= 3))
+		if (open_g and not has_mount_mod) or dismounted_end then
+			if open_g and sready.post_round_loot(hero, pos) then return true end
 			side.globe_done = true
+			plates.clear_nav_cache()
 			return false
 		end
-		-- 2) Mounted on globe: yield 100% to Umbrella!
+		-- 2) Mounted on globe: yield 100% to Umbrella (with exit escape if backstage is open & hero sits still / lingering mod)!
 		if has_mount_mod then
 			if not g.open then
 				g.open = true
 				plates.clear_nav_cache()
 			end
 			g.mounted_ever = true
+			if open_g then
+				if not g.exit_pos or (pos - g.exit_pos):Length2D() > 45 then
+					g.exit_pos = pos
+					g.exit_still_t = t
+				elseif (t - (g.exit_still_t or t)) > (dash_live and 3.5 or 1.8) then
+					side.globe_done = true
+					plates.clear_nav_cache()
+					return false
+				end
+			else
+				g.exit_pos, g.exit_still_t = nil, nil
+			end
 			set_task("sideshow", "globe")
 			return true
 		end
-		-- 3) No pressure_trigger buttons exist in Rolling Globe: go straight to a FREE globe trigger!
-		if sready.globe_mount(hero) then return true end
-		if sready.advance_into_room(hero, "globe", {globe = true}) then return true end
+		-- 3) Entry: if a FREE reachable globe is already open ahead, mount it immediately;
+		--    otherwise check for pre-curtain start buttons (strict), detect curtain open, or advance into the room!
+		if not g.open then
+			local ally_mounted = false
+			for _, pe in ipairs(plates.ally_info(hero)) do
+				local pa = NPC.GetAbility(pe.unit, "dark_carnival_rolling_globe_mad_dash")
+				if (pa and not Ability.IsHidden(pa) and Ability.IsActivated(pa)) then
+					ally_mounted = true
+					break
+				end
+			end
+			local has_pad = NPC.HasModifier(hero, PLATE) and not plates.is_old_point(pos, 240)
+				and not (run.stage_start_pos and (pos - run.stage_start_pos):Length2D() < 180 and (t - (run.stage_start_at or 0)) < 2.0)
+			if has_pad then
+				g.was_ready = true
+				g.ready_pos = pos
+				g.ready_last_t = t
+			end
+			local jumped_out = g.prev_scan_pos and (pos - g.prev_scan_pos):Length2D() > 160
+			g.prev_scan_pos = pos
+			local lost_ready = g.was_ready and not has_pad and g.ready_pos
+				and (pos - g.ready_pos):Length2D() <= 110
+				and g.ready_last_t and (t - g.ready_last_t) <= 2.5
+			if ally_mounted or jumped_out or lost_ready then
+				g.open = true
+				plates.clear_nav_cache()
+				log("globe: curtain open -> mounting free globe")
+			end
+		end
+		if sready.globe_mount(hero, true) then return true end
+		if not g.open and not g.mounted_ever then
+			if sready.step(hero, "globe", nil, {globe = true, strict = true, rect_ok = true, quad_ok = true}) then return true end
+		end
+		if sready.globe_mount(hero, false) then return true end
+		if sready.advance_into_room(hero, "globe", {globe = true, fallback_pos = sready.find_room_origin(hero, "globe")}) then return true end
 		set_task("sideshow", "globe")
 		return true
 
@@ -15680,10 +16490,11 @@ local function sideshow_step(hero, forced_kind)
 		local pos = Entity.GetAbsOrigin(hero)
 		if run.rope_fresh then
 			run.rope_fresh = false
-			rope.logic, rope.surveyed, rope.ready_logged, rope.start_seen = nil, false, false, nil
-			rope.curtain_open, rope.was_ready, rope.ready_pos, rope.ready_last_t = false, false, nil, nil
+			rope.logic, rope.logic_scan_t, rope.surveyed, rope.ready_logged, rope.start_seen = nil, 0, false, false, nil
+			rope.curtain_open, rope.was_ready, rope.was_plate_only, rope.ready_pos, rope.pre_curtain_pos, rope.ready_last_t = false, false, false, nil, nil, nil
 			rope.prev_scan_pos, rope.finished, rope.bad_ents, rope.tgt = nil, false, {}, nil
 			rope.mount_id, rope.mount_since, rope.mount_flip = nil, nil, 0
+			rope.last_nav_clear, rope.ally_ready_cleared = 0, false
 		end
 		local jump_ab = NPC.GetAbility(hero, "dark_carnival_tight_rope_jump")
 		local shield_ab = NPC.GetAbility(hero, "dark_carnival_tight_rope_shield")
@@ -15713,22 +16524,29 @@ local function sideshow_step(hero, forced_kind)
 			set_task("sideshow", "balance act: done")
 			return true
 		end
-		if rope.logic == nil then
+		if not rope.logic and t >= (rope.logic_scan_t or 0) then
+			rope.logic_scan_t = t + 1.0
 			local npc = nearest_npc(hero, function(name) return name == "npc_dota_dark_carnival_tight_rope" end)
-			rope.logic = npc and Entity.GetAbsOrigin(npc) or false
+			if npc then rope.logic = Entity.GetAbsOrigin(npc) end
 		end
 		-- 4) Detect curtain open (ally walking on rope, hero lost ROPE_READY/PLATE, or ejected >160u)
 		if not rope.curtain_open then
-			local ally_walking = false
+			local ally_walking, ally_ready = false, false
 			for _, pe in ipairs(plates.ally_info(hero)) do
 				if NPC.HasModifier(pe.unit, ROPE_WALKING) then ally_walking = true break end
+				if NPC.HasModifier(pe.unit, ROPE_READY) then ally_ready = true end
 			end
-			local has_pad = is_ready or (NPC.HasModifier(hero, PLATE) and not plates.is_old_point(pos, 520))
+			if ally_ready and not rope.ally_ready_cleared then
+				rope.ally_ready_cleared = true
+				plates.clear_nav_cache()
+			end
+			local has_pad = is_ready or (NPC.HasModifier(hero, PLATE) and not plates.is_old_point(pos, 240))
 			if has_pad then
-				local stale_tp = run.stage_start_pos and (pos - run.stage_start_pos):Length2D() < 260
-					and (t - (run.stage_start_at or 0)) < 2.5
+				local stale_tp = run.stage_start_pos and (pos - run.stage_start_pos):Length2D() < 180
+					and (t - (run.stage_start_at or 0)) < 2.0
 				if not stale_tp then
 					rope.was_ready = true
+					rope.was_plate_only = (not is_ready) and NPC.HasModifier(hero, PLATE)
 					rope.ready_pos = pos
 					rope.ready_last_t = t
 				end
@@ -15740,12 +16558,34 @@ local function sideshow_step(hero, forced_kind)
 				and rope.ready_last_t and (t - rope.ready_last_t) <= 2.5
 			if ally_walking or jumped_out or lost_ready then
 				rope.curtain_open = true
+				if rope.was_plate_only and rope.ready_pos then
+					rope.pre_curtain_pos = rope.ready_pos
+				end
 				plates.clear_nav_cache()
 				log("rope: curtain open -> stepping onto rope")
 			end
 		end
 		if rope.curtain_open then
+			-- If already standing alone on a ROPE_READY launch pad, hold calmly instead of stepping off!
+			if is_ready then
+				local shared_pad = false
+				for _, pe in ipairs(plates.ally_info(hero)) do
+					if (pe.pos - pos):Length2D() < 90 then shared_pad = true break end
+				end
+				if not shared_pad then
+					set_task("sideshow", "balance act: ready")
+					return true
+				end
+			end
 			if sready.rope_mount(hero) then return true end
+			if sready.step(hero, "balance act", nil, {rope = true, strict = true}) then return true end
+			local ro_c = sready.find_room_origin(hero, "rope")
+			local anc_c = ro_c and sready.offset_pt(ro_c, {-3520, 0, 0}, pos.z) or nil
+			if anc_c and (anc_c - pos):Length2D() > 260 and plates.near_path_ok(pos, anc_c, 160) then
+				set_task("sideshow", "balance act: into room")
+				walk_to(anc_c, false)
+				return true
+			end
 			set_task("sideshow", "balance act")
 			return true
 		end
@@ -15776,36 +16616,54 @@ local function sideshow_step(hero, forced_kind)
 	elseif kind == "brawl" then
 		-- Big Top Brawl (FFA PvP):
 		-- Phase 1 (pre-start): 4 red star start buttons sit in the 4 corners of the wooden arena.
-		-- Keep fight.brawl = false so we NEVER chase or burn spells on teammates before all 4 stand on buttons!
-		-- Phase 2 (active fight): once damage occurs, ready modifiers drop together, timer resets, real enemy team
-		-- activates, or the 45s prep clock expires -> turn fight.brawl = true and fight aggressively inside the arena!
+		-- Keep fight.brawl = false and claim a FREE corner button using the same clean logic as Mystery Boxes!
+		-- Phase 2 (active fight): once pads deactivate together, real HP drops occur, timer resets, active mod /
+		-- enemy team activates, or the 45s prep clock expires -> clear nav cache, turn fight.brawl = true and fight!
+		-- Phase 3 (done / ejected / backstage open): mark brawl_done so we NEVER return to start buttons and exit cleanly.
 		local pos = Entity.GetAbsOrigin(hero)
 		local open_b = backstage_open()
-		if open_b then
+		if run.brawl_done or side.brawl_done or (run.brawl_state and run.brawl_state.done) or open_b then
 			fight.brawl = false
-			if sready.post_round_loot(hero, pos) then return true end
+			run.brawl_done = true
+			side.brawl_done = true
+			if run.brawl_state then run.brawl_state.done = true end
+			if open_b and sready.post_round_loot(hero, pos) then return true end
 			return false
 		end
 		local bs = run.brawl_state
 		if not bs or bs.enc ~= name then
-			bs = {enc = name, entered = t, started = false, saw_ready = false, no_ready_since = nil, last_left = phase_left(), logged_wait = false}
+			bs = {
+				enc = name, entered = t, started = false, started_at = nil, done = false,
+				saw_ready = false, max_ready = 0, my_ready_pos = nil, my_ready_t = nil,
+				no_ready_since = nil, last_left = phase_left(), min_left = nil,
+				logged_wait = false, hp_snap = {}, alive_snap = {}, last_nav_clear = t, brawl_o = nil,
+			}
 			run.brawl_state = bs
+			plates.clear_nav_cache()
 		end
 		local t_in = t - bs.entered
 		local cur_left = phase_left()
 		local me_ready = sready.has_ready_mod(hero, {brawl = true})
 		local peers, ready_peers, still_peers = sready.update_peers(hero, t, {brawl = true})
 		local any_hurt, any_dead, any_real_enemy = false, false, false
+		local dmg_n = 0
 		local inv_st = Enum.ModifierState and Enum.ModifierState.MODIFIER_STATE_INVULNERABLE or 8
-		if t_in >= 1.5 and hp_frac(hero) < 0.96 then any_hurt = true end
+		local my_idx = Entity.GetIndex(hero)
+		local my_hp = hp_frac(hero)
+		if bs.hp_snap[my_idx] == nil or my_hp > bs.hp_snap[my_idx] then bs.hp_snap[my_idx] = my_hp end
+		if t_in >= 2.5 and (bs.hp_snap[my_idx] - my_hp) >= 0.10 then dmg_n = dmg_n + 1 end
 		for _, u in ipairs(NPCs.GetAll()) do
 			if u ~= hero and NPC.IsHero(u) and not NPC.IsIllusion(u) and not Entity.IsDormant(u) then
+				local uid = Entity.GetIndex(u)
 				if not Entity.IsAlive(u) then
-					if t_in >= 2.0 then any_dead = true end
+					if t_in >= 2.0 and bs.alive_snap[uid] then any_dead = true end
 				else
+					bs.alive_snap[uid] = true
 					local ud = (Entity.GetAbsOrigin(u) - pos):Length2D()
 					if ud <= 3600 then
-						if t_in >= 1.5 and hp_frac(u) < 0.96 then any_hurt = true end
+						local uhp = hp_frac(u)
+						if bs.hp_snap[uid] == nil or uhp > bs.hp_snap[uid] then bs.hp_snap[uid] = uhp end
+						if t_in >= 2.5 and (bs.hp_snap[uid] - uhp) >= 0.10 then dmg_n = dmg_n + 1 end
 						if not Entity.IsSameTeam(hero, u) and not NPC.HasState(u, inv_st) then
 							any_real_enemy = true
 						end
@@ -15813,11 +16671,23 @@ local function sideshow_step(hero, forced_kind)
 				end
 			end
 		end
-		if me_ready or #ready_peers >= 1 then
+		local ready_n = (me_ready and 1 or 0) + #ready_peers
+		if ready_n > (bs.max_ready or 0) then bs.max_ready = ready_n end
+		if me_ready then
+			bs.my_ready_pos = pos
+			bs.my_ready_t = t
+		end
+		if ready_n >= 1 then
 			bs.saw_ready = true
 			bs.no_ready_since = nil
 		elseif bs.saw_ready then
 			bs.no_ready_since = bs.no_ready_since or t
+		end
+		local lost_my_ready = bs.my_ready_pos ~= nil and not me_ready and #ready_peers == 0
+			and (pos - bs.my_ready_pos):Length2D() <= 115
+			and bs.my_ready_t ~= nil and (t - bs.my_ready_t) <= 2.5
+		if dmg_n >= 2 or (dmg_n >= 1 and ready_n == 0 and ((bs.max_ready or 0) >= 2 or t_in >= 8.0)) then
+			any_hurt = true
 		end
 		local active_mod = false
 		for _, m in ipairs(NPC.GetModifiers(hero) or {}) do
@@ -15839,22 +16709,32 @@ local function sideshow_step(hero, forced_kind)
 			elseif active_mod then reason = "active_mod"
 			elseif timer_jumped then reason = "timer_reset"
 			elseif any_real_enemy and #ready_peers == 0 and not me_ready and t_in >= 2.5 then reason = "enemy_team"
-			elseif bs.saw_ready and bs.no_ready_since and (t - bs.no_ready_since) >= 1.1 and t_in >= 4.0 and #still_peers < 3 then reason = "ready_cleared"
+			elseif lost_my_ready and (bs.max_ready or 0) >= 2 then reason = "my_pad_cleared"
+			elseif (bs.max_ready or 0) >= 3 and bs.no_ready_since and (t - bs.no_ready_since) >= 0.8 and t_in >= 3.5 then reason = "ready_cleared"
 			elseif t_in >= 46.5 then reason = "prep_timeout"
 			end
 			if reason then
 				bs.started = true
+				bs.started_at = t
 				fight.brawl = true
-				log("brawl: FIGHT started", reason, string.format("t=%.1fs left=%s", t_in, tostring(cur_left)))
+				plates.clear_nav_cache()
+				log("brawl: FIGHT started", reason, string.format("t=%.1fs left=%s max_r=%d", t_in, tostring(cur_left), bs.max_ready or 0))
 			else
 				fight.brawl = false
+				bs.brawl_o = bs.brawl_o or sready.find_room_origin(hero, "brawl")
 				if not bs.logged_wait then
 					bs.logged_wait = true
 					log("brawl: pre-start -> stepping onto free corner button")
 				end
-				if sready.step(hero, "brawl", nil, {rect_ok = true, quad_ok = true, brawl = true}) then return true end
-				if not me_ready and sready.advance_into_room(hero, "brawl", {brawl = true}) then return true end
-				-- While teammates are still running toward the 4 corner buttons in the first few seconds,
+				if sready.step(hero, "brawl", bs.brawl_o, {rect_ok = true, quad_ok = true, brawl = true}) then return true end
+				if not me_ready then
+					if t - (bs.last_nav_clear or 0) >= 1.5 then
+						bs.last_nav_clear = t
+						plates.clear_nav_cache()
+					end
+					if sready.advance_into_room(hero, "brawl", {brawl = true, fallback_pos = bs.brawl_o}) then return true end
+				end
+				-- While teammates are still running toward the 4 corner buttons,
 				-- stay calmly in the arena instead of falling through to stage_step / running to the exit!
 				if me_ready then
 					set_task("sideshow", "brawl: ready")
@@ -15863,6 +16743,18 @@ local function sideshow_step(hero, forced_kind)
 				end
 				return true
 			end
+		end
+
+		if cur_left ~= nil and cur_left > 0 then
+			bs.min_left = bs.min_left and math.min(bs.min_left, cur_left) or cur_left
+		elseif bs.started_at and (t - bs.started_at) >= 12.0 and cur_left == 0 and bs.min_left and bs.min_left <= 4 then
+			fight.brawl = false
+			run.brawl_done = true
+			side.brawl_done = true
+			bs.done = true
+			plates.clear_nav_cache()
+			log("brawl: round ended (timer 0)")
+			return false
 		end
 
 		fight.brawl = true
@@ -16073,6 +16965,7 @@ local function airlock_step(hero)
 			cw.channeling = true
 			cw.chan_end = nil
 			cw.arrived = cw.arrived or t
+			cw.tries = 0
 			set_task("chest")
 			run.chest_loot_until = t + 2.6
 			if t - cw.started < 11.5 then return true end
@@ -16090,6 +16983,17 @@ local function airlock_step(hero)
 			end
 			set_task("chest")
 			return true
+		end
+		-- Watchdog: several interact attempts with zero channel ever starting (wrong interaction,
+		-- dead server object, chest already consumed by a teammate) — stop standing forever (user report:
+		-- chest approached but never opened). Give up and let the run continue.
+		if not cw.channeling and (cw.tries or 0) >= 6 then
+			run.opened_chests = run.opened_chests or {}
+			run.opened_chests[idx] = true
+			run.chest_watch = nil
+			run.chest_stick = nil
+			log("chest: giving up (no channel after 6 tries)", cname, idx)
+			return false
 		end
 		if cd <= 220 then cw.arrived = cw.arrived or t end
 		local ally_ch = false
@@ -16364,9 +17268,11 @@ end
 local function stage_step(hero)
 	local pos = Entity.GetAbsOrigin(hero)
 	if not run.safe then run.safe = pos end
-	-- Never interrupt an active outpost/objective channel (unless spotlight forces moving, critically dying, or exit is open!)
+	-- Never interrupt an active outpost/objective channel (unless spotlight forces moving, the door is open,
+	-- a washout crowd is closing in, or we're critically hurt — then the channel is over, run!)
+	local ch_foes = ui.fight:Get() and fight.enemies(hero, pos, 520) or {}
 	if __hero_channel_like(hero)
-		and not spot.active and not backstage_open() and hp_frac(hero) >= 0.24 then
+		and not spot.active and not backstage_open() and hp_frac(hero) >= 0.24 and #ch_foes < 6 then
 		set_task("optional", "channel")
 		return true
 	end
@@ -16383,7 +17289,9 @@ local function stage_step(hero)
 		end
 	end
 	-- Explicit pressure-plate objective outside airlock (e.g. stage 3-3 / penultimate fight 4-button start)
-	if ui.objectives:Get() and wants("StandOnPressurePlate") then
+	-- NEVER hijack an open exit or a finished minigame (e.g. Rolling Globe / Brawl / Boxes exiting to backstage)!
+	local bonus_done_early = run.brawl_done or side.brawl_done or side.mbox_done or side.cannon_done or side.globe_done or side.uni_done or side.rope_done
+	if ui.objectives:Get() and wants("StandOnPressurePlate") and not backstage_open() and not bonus_done_early then
 		local near_e = ui.fight:Get() and fight.enemies(hero, pos, 600) or {}
 		if #near_e == 0 then
 			if sready.holdout_plate_step(hero) then return true end
@@ -16817,8 +17725,10 @@ local function stage_step(hero)
 	-- optional objective first, unless something is already on top of us
 	if not hold and ui.optional:Get() and wants("Survive") and optional_safe(hero) and optional_step(hero) then return true end
 	-- On non-timed gauntlet/corridor stages (no Survive / DefeatBoss), keep advancing toward exit/hint while fighting
-	-- NEVER pull toward the closed exit during Big Top Brawl (bonus_player_battle) — fight across the whole arena!
+	-- NEVER pull toward the closed exit during active Big Top Brawl (bonus_player_battle) — fight across the whole arena!
 	local is_brawl = (run.encounter == "bonus_player_battle") and not open
+		and not run.brawl_done and not side.brawl_done
+		and (run.brawl_state ~= nil and run.brawl_state.started == true and not run.brawl_state.done)
 	local push_goal = corridor_goal
 	if not is_brawl and not push_goal and ui.objectives:Get() and not wants("Survive") and not wants("DefeatBoss") then
 		push_goal = (open and run.arrow) or hint_spot(hero) or (not run.timed_stage and exit_spot(hero)) or nil
@@ -16875,17 +17785,29 @@ local function stage_step(hero)
 		end
 	end
 	-- Quiet room button/plate pickup: includes penultimate / pre-boss 4-button rooms when no enemies have spawned yet!
+	-- NEVER run pre-round start-button fallback after any minigame has already finished or while Big Top Brawl is active!
 	local quiet_no_enemies = #fight.enemies(hero, pos, 3200) == 0
 	local enc_low = (run.encounter or ""):lower()
-	local may_have_start_pads = is_boss_stage or wants("StandOnPressurePlate")
+	local bonus_done = run.brawl_done or side.brawl_done or side.mbox_done or side.cannon_done or side.globe_done or side.uni_done or side.rope_done
+	local may_have_start_pads = (not bonus_done) and (not is_brawl) and (is_boss_stage or wants("StandOnPressurePlate")
 		or enc_low:find("^bonus_") ~= nil or enc_low:find("finale", 1, true) ~= nil
-		or enc_low:find("stage_3", 1, true) ~= nil or enc_low:find("act2_3", 1, true) ~= nil
+		or enc_low:find("stage_3", 1, true) ~= nil or enc_low:find("act2_3", 1, true) ~= nil)
 	if (not is_boss_stage or open or quiet_no_enemies) and ui.objectives:Get() and (not wants("Survive") or (hold_left and hold_left <= 4)) then
 		local _, rpeers, team_c = plates.ally_info(hero)
-		if #rpeers > 0 then
-			if stand_on_plate(hero) then return true end
-			if sready.step(hero, "plate", rpeers[1].pos, {rect_ok = true, quad_ok = true}) then return true end
-		elseif quiet_no_enemies and not open then
+		if #rpeers > 0 and (open or (not bonus_done and not is_brawl)) then
+			if open then
+				local rp_d = (rpeers[1].pos - pos):Length2D()
+				if rp_d > 520 then
+					set_task("backstage")
+					walk_to(rpeers[1].pos, false)
+					return true
+				end
+				if stand_on_plate(hero, rpeers[1].pos, 520) then return true end
+			else
+				if stand_on_plate(hero) then return true end
+				if sready.step(hero, "plate", rpeers[1].pos, {rect_ok = true, quad_ok = true}) then return true end
+			end
+		elseif quiet_no_enemies and not open and not bonus_done and not is_brawl then
 			-- Search for a fresh 2x2 / 4-button cluster ahead (even when all 4 bots are still grouped at the entrance!)
 			local team_ahead = team_c and (team_c - pos):Length2D() > 500
 			if may_have_start_pads or team_ahead then
@@ -17068,6 +17990,16 @@ local function stage_step(hero)
 		end
 		if hold then
 			local min_roam_t = 10
+			-- Boss stages keep the door shut until the boss spawns; walking to the room center
+			-- accelerates the spawn (user report) — never stand AFK at the gate on a boss stage.
+			if (is_boss_enc or wants("DefeatBoss")) and #fight.enemies(hero, pos, 3400) == 0 then
+				local bmid2 = spot.arena_center(hero, pos)
+				if bmid2 and (bmid2 - pos):Length2D() > 300 then
+					set_task("approach")
+					walk_to(bmid2)
+					return true
+				end
+			end
 			-- Don't stand AFK at the closed door when healthy and plenty of time remains:
 			-- do optional objectives, grab pickups/crates, or go help teammates fighting in the arena!
 			if ui.optional:Get() and carrying_crystal(hero) and optional_safe(hero) and optional_step(hero) then
@@ -17124,10 +18056,10 @@ local function stage_step(hero)
 		local nav_goal = (open and (run.arrow or exit_spot(hero, true) or ally_lead))
 			or ((not is_brawl) and ui.objectives:Get() and (open or not wants("DefeatBoss")) and (exit_spot(hero, true) or hint_spot(hero)))
 			or (open and ally_lead)
-			or hint_spot(hero)
+			or ((not is_brawl) and hint_spot(hero))
 			or nil
 		if is_brawl and not nav_goal then
-			local bmid = spot.arena_center(hero, pos)
+			local bmid = sready.find_room_origin(hero, "brawl") or spot.arena_center(hero, pos)
 			if bmid and (bmid - pos):Length2D() > 260 then
 				set_task("sideshow", "brawl roam")
 				walk_to(bmid)
@@ -17140,13 +18072,13 @@ local function stage_step(hero)
 			return true
 		end
 		-- Pre-round start button / plate fallback when room is quiet, exit is STILL closed, and a button/quad/ready peer is visible
-		if ui.sideshows:Get() and not open and not side.mbox_done and not side.cannon_done and not side.globe_done and not side.uni_done and not side.rope_done
+		if ui.sideshows:Get() and not open and not is_brawl and not bonus_done
 			and sready.step(hero, "start", nil, {strict = true, rect_ok = true, quad_ok = true}) then
 			return true
 		end
 		-- If a boss/penultimate room hasn't started yet (0 enemies, gate closed) and buttons are still ahead in fog,
 		-- step forward toward the arena center / hint instead of idling at the entrance!
-		if not open and not is_brawl and #fight.enemies(hero, pos, 3200) == 0 and (wants("DefeatBoss") or wants("StandOnPressurePlate")) then
+		if not open and not is_brawl and #fight.enemies(hero, pos, 3200) == 0 and (wants("DefeatBoss") or wants("StandOnPressurePlate") or is_boss_enc) then
 			local amid = hint_spot(hero) or spot.arena_center(hero, pos)
 			if amid and (amid - pos):Length2D() > 280 then
 				set_task("plate_go")
@@ -18006,37 +18938,38 @@ local function plan_for(hero_name, points)
 		local rows_data, base_wr = brain_upgrade_stats(hero_name)
 		if rows_data then
 			local row_names = {"power", "resources", "attack", "spells", "survival", "shop"}
-			local blocked_at = {}
 			local node_score = {}
 			for _, rname in ipairs(row_names) do
 				local rlist = BLESSING_ROWS[rname]
 				local cells = type(rows_data[rname]) == "table" and rows_data[rname] or {}
-				-- The dump emits NO cell for a node that zero players bought (verified across heroes:
-				-- resources#8 max_life_1, attack#8 lifesteal_1, spells#6 aoe_bonus_1, spells#8 spell_lifesteal_1,
-				-- shop#8 shop_slot_1, attack#7 attack_speed_pct_1 are EMPTY for every hero and difficulty).
-				-- The chain is strictly left-to-right, so such a node is a dead end: nothing behind it is
-				-- reachable, and there is no data to justify buying it ("8 не качает вообще"). Block the row there.
+				-- A dump cell that zero players bought used to HARD-BLOCK the rest of the row, which made
+				-- the imbalanced 4- (3 cost) and 8-position (6 cost) capstones — the exact picks the author
+				-- demands on every line, "8 не качает вообще" — unreachable. Rows stay traversable now:
+				-- nodes with dump data dominate normally; data-dead nodes carry a modest default score,
+				-- so the chain keeps advancing toward the end-cap nodes the author wants.
 				for idx = 1, #rlist do
 					local c = cells[idx]
-					if not (type(c) == "table" and type(c.rate) == "number") then
-						blocked_at[rname] = idx
-						break
+					local rate = nil
+					local wr = base_wr
+					if type(c) == "table" and type(c.rate) == "number" then
+						rate = c.rate
+						wr = (type(c.n) == "number" and c.n >= 10 and type(c.wr) == "number") and c.wr or base_wr
 					end
-				end
-				local limit = (blocked_at[rname] or (#rlist + 1)) - 1
-				for idx = 1, limit do
-					local c = cells[idx]
-					local rate = c.rate
-					local wr = (type(c.n) == "number" and c.n >= 10 and type(c.wr) == "number") and c.wr or base_wr
 					local off_role = (attacker and rname == "spells") or ((not attacker) and rname == "attack")
-					local role_mult = (off_role and rate < 0.35) and 0.32 or 1.0
+					local role_mult = (off_role and (rate or 0) < 0.35) and 0.32 or 1.0
 					local delta = wr - base_wr
 					if delta < -0.14 then delta = -0.14 elseif delta > 0.25 then delta = 0.25 end
-					-- Winrate-first value with diminishing-returns popularity (sqrt): the author asked for
-					-- "качай то, что на ветке имеет больше всего винрейта". Pick rate still counts (a node
-					-- nobody buys is cheap to skip) but can no longer veto a branch node whose winrate is fine,
-					-- and no cost-manufactured multiplier inflates the 3/6-cost capstones.
-					node_score[rlist[idx]] = math.max(0.001, math.sqrt(rate) * (1.0 + delta * 2.0) * role_mult)
+					local nkey = rlist[idx]
+					local cid = BLESSINGS[nkey] and BLESSINGS[nkey].cost or 1
+					-- Imbalance picks the author insists are mandatory: the 3-cost (position 4) and
+					-- 6-cost (position 8) end nodes of every chain. Reward them on top of raw data.
+					local imbalance = (cid >= 6 and 1.6) or (cid >= 3 and 1.3) or 1.0
+					if rate then
+						node_score[nkey] = math.max(0.001, math.sqrt(rate) * (1.0 + delta * 2.0) * role_mult * imbalance)
+					else
+						-- data-dead cell (nobody bought it / dump hole): still purchasable, modest score
+						node_score[nkey] = math.max(0.001, 0.38 * role_mult * imbalance)
+					end
 				end
 			end
 
@@ -18049,7 +18982,7 @@ local function plan_for(hero_name, points)
 				for _, rname in ipairs(row_names) do
 					local rlist = BLESSING_ROWS[rname]
 					local d0 = depth[rname]
-					local row_end = (blocked_at[rname] or (#rlist + 1)) - 1
+					local row_end = #rlist
 					local b_cost, b_sum = 0, 0
 					for step = 1, math.min(4, row_end - d0) do
 						local nkey = rlist[d0 + step]
@@ -18058,7 +18991,9 @@ local function plan_for(hero_name, points)
 						b_cost = b_cost + row.cost
 						if b_cost > rem then break end
 						b_sum = b_sum + (node_score[nkey] or 0)
-						local vpp = b_sum / math.pow(b_cost, 0.35)
+						-- Tiny cost damping (0.12, was 0.35) so 3- and 6-cost imbalance nodes are no longer
+						-- priced out of the value-per-point race. Winrate-first value, sqrt popularity.
+						local vpp = b_sum / math.pow(b_cost, 0.12)
 						if vpp > best_val then
 							best_row, best_len, best_val, best_cost = rname, step, vpp, b_cost
 						end
@@ -18086,8 +19021,7 @@ local function plan_for(hero_name, points)
 				for _, nkey in ipairs(fallback) do
 					local row = BLESSINGS[nkey]
 					local np = node_pos[nkey]
-					local blocked = np and blocked_at[np.r]
-					if row and np and not taken_id[row.id] and depth[np.r] == np.i - 1 and used + row.cost <= points and not (blocked and np.i >= blocked) then
+					if row and np and not taken_id[row.id] and depth[np.r] == np.i - 1 and used + row.cost <= points then
 						ids[#ids + 1] = row.id
 						taken_id[row.id] = true
 						depth[np.r] = np.i
@@ -22562,6 +23496,14 @@ function B.keep_score(name, prof, v, aug)
 			end
 		end
 	end
+	-- Win-rate aware valuation (user report: "норм оценивание предметов" — the bot kept drafting Kaya/Phase-class
+	-- mid winners off raw component cost while the cards it sees say otherwise). Blend toward live card WR:
+	-- a +9 winrate card beats an equal-cost 60% one, mirrored/penalised on the downside. Bounded, no hard bans.
+	local wr_row = v and v.shop and v.shop[name]
+	if wr_row and type(wr_row.wr) == "number" and (wr_row.bought or 0) >= 50 then
+		local wr = wr_row.wr
+		score = score * math.max(0.78, math.min(1.45, 1 + (wr - 0.5) * 1.6))
+	end
 	return score
 end
 
@@ -22864,6 +23806,7 @@ function B.has_pending_upgrades(state, v)
 	if not counts then return false, 0 end
 	local bwr = (v and v.data and v.data.wr) or 0.5
 	local upg_cnt = 0
+	local owned_any_parent = false
 	for owned, cnt in pairs(counts) do
 		if cnt > 0 and B.is_cap_item(owned) then
 			local oc = B.item_cost(owned, 0)
@@ -22887,6 +23830,7 @@ function B.has_pending_upgrades(state, v)
 							end
 						end
 						if uses_owned then
+							owned_any_parent = true
 							local in_path = v and v.path and B.path_step(v, parent) ~= nil
 							local in_smart = v and v.smart_core and B.smart_step(v, parent) ~= nil
 							local in_plan = B.plan_index(parent) ~= nil
@@ -22906,6 +23850,10 @@ function B.has_pending_upgrades(state, v)
 			if found_upg then upg_cnt = upg_cnt + 1 end
 		end
 	end
+	-- Fallback: replay stats miss many custom-mode items, which dumped a perfectly upgradeable
+	-- loadout straight into "affixes" phase and the item line froze (user report: items never upgraded).
+	-- Any owned item that feeds ANY sane parent recipe still counts as "upgrades pending".
+	if upg_cnt == 0 and owned_any_parent then return true, 1 end
 	return upg_cnt > 0, upg_cnt
 end
 
@@ -23186,8 +24134,11 @@ local function slot_change(item, consumed, state, prof, v, fallback_cost, is_pin
 		local min_diff = rich and (((not rep.raw) and rep.cost >= 3200) and 1500 or 900) or 1350
 		local strong_new = is_boots or is_core or guided_tight or (rich and mult >= 0.92 and c >= 2800) or (mult >= 0.95 and c >= 3200)
 		local mid_core_ok = (not ((not rep.raw) and rep.cost >= 3200)) or is_core or is_boots or guided_tight
-		if (state.bp_free + bp_freed <= 0) or (rep_too_high and not is_boots)
-			or not strong_new or not mid_core_ok or (worth - rep.value < min_diff) then
+		-- Non-build junk in an active slot (potion/token/scroll/snack) is never worth protecting:
+		-- always allow the swap for a real item (this is the "inventory looks full but isn't" case).
+		local rep_junk = not B.is_cap_item(rep.name)
+		if not rep_junk and ((state.bp_free + bp_freed <= 0) or (rep_too_high and not is_boots)
+			or not strong_new or not mid_core_ok or (worth - rep.value < min_diff)) then
 			return -9999, worth, rep, used_eq, used_bp, out, mult, tag .. "+full", is_core
 		end
 	end
@@ -23553,9 +24504,14 @@ local function scroll_option(entry, prof, v, init_state)
 			if top_scroll and rem_gold >= 4200 then return w * 0.88 end
 			return w * 0.46
 		end
-		-- Phase 1 ("build", < 6 items): prioritize filling 6 real slots before spending gold on scrolls
-		if state and (state.real_items or 0) < 4 and not top_scroll then
-			return w * 0.52
+		-- Phase 1 ("build", < 6 items): prioritize filling ALL 6 real slots BEFORE scrolls —
+		-- user report: at 4/6 items the hero bought only augments and stopped itemizing. Throttle
+		-- scrolls hard while any build slot is still empty (top scrolls survive, junk doesn't).
+		local cap_n1 = B.owned_cap_count(state)
+		if cap_n1 < B.max_items_cap() then
+			local missing = B.max_items_cap() - cap_n1
+			if missing >= 2 then return w * (top_scroll and 0.58 or 0.38) end
+			return w * (top_scroll and 0.72 or 0.52)
 		end
 		return w * (top_scroll and 0.85 or 0.62)
 	end
