@@ -1,5 +1,5 @@
 
-local DC_VERSION = "2.5"
+local DC_VERSION = "2.5.0"
 
 local __loaders, __loaded = {}, {}
 local function __require(name)
