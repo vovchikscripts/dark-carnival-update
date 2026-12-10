@@ -2511,7 +2511,7 @@ function fight.cast_spell(ability, ctx)
 			base.kind = "ground"
 		end
 		if base.kind then
-			log("ult fallback:", Ability.GetName(ability), "=>", base.kind)
+			if Log and Log.Write then Log.Write("ult fallback: " .. tostring(Ability.GetName(ability)) .. " => " .. base.kind) end
 			info = base
 		end
 	end
@@ -7413,6 +7413,42 @@ local function snap_walkable(cx, cy, ref_x, ref_y, max_r, is_free)
 	return cx, cy
 end
 
+local function seg_d2(px, py, ax, ay, bx, by)
+	local dx, dy = bx - ax, by - ay
+	local l2 = dx * dx + dy * dy
+	local u = l2 > 0 and math.max(0, math.min(1, ((px - ax) * dx + (py - ay) * dy) / l2)) or 0
+	local ex, ey = ax + dx * u - px, ay + dy * u - py
+	return ex * ex + ey * ey
+end
+
+local function unlearn_walls_along(from, pts)
+	local cells, walls = run.wall_cells, run.walls
+	local ax, ay = from.x, from.y
+	for i = 1, #pts do
+		local bx, by = pts[i].x, pts[i].y
+		if cells then
+			local dx, dy = bx - ax, by - ay
+			local n = math.max(1, math.ceil(math.sqrt(dx * dx + dy * dy) / (GRID * 0.5)))
+			for s = 0, n do
+				local cx, cy = cell_of(ax + dx * s / n), cell_of(ay + dy * s / n)
+				for ox = -1, 1 do
+					for oy = -1, 1 do cells[grid_key(cx + ox, cy + oy)] = nil end
+				end
+			end
+		end
+		if walls then
+			local left = {}
+			for _, w in ipairs(walls) do
+				if seg_d2(w.x, w.y, ax, ay, bx, by) >= 4900 then left[#left + 1] = w end
+			end
+			walls = left
+		end
+		ax, ay = bx, by
+	end
+	run.walls = walls
+	run.wall_version = (run.wall_version or 0) + 1
+end
+
 local function find_path(from, goal, ignore_learned, loose_diag, max_budget, max_pad)
 	local z = from.z
 	local t = now()
@@ -7621,8 +7657,7 @@ local function ensure_path(pos, goal, force)
 	if not points and run.wall_cells and next(run.wall_cells) and t >= (run.wall_reset_at or 0) then
 		local raw_pts, raw_len = find_path(pos, goal, true, true, 2800, 36)
 		if raw_pts then
-			run.wall_cells, run.walls = nil, nil
-			run.wall_version = (run.wall_version or 0) + 1
+			unlearn_walls_along(pos, raw_pts)
 			run.wall_reset_at = t + 6
 			points, plen = raw_pts, raw_len
 			log("cleared learned walls that blocked the corridor")
@@ -10009,7 +10044,7 @@ local function best_spot(hx, hy, z, units, margin, goal, pull)
 			local a = math.atan(spot.y - hy, spot.x - hx)
 			local c = spot_cost(spot.x, spot.y, units, margin, nil, 0, 0) + LANE * lane_cost(hx, hy, z, a, units, pushing) + goal_cost(spot.x, spot.y)
 				+ stuck_cost(hx, hy, spot.x, spot.y) + closed_cost(spot.x, spot.y, z, pushing, cx, cy, esc_k)
-			if c <= best_c + 0.25 then best_x, best_y, best_c = spot.x, spot.y, c end
+			if c <= best_c + 0.25 * (1 + esc_k) then best_x, best_y, best_c = spot.x, spot.y, c end
 		end
 	end
 	return best_x, best_y, here, best_c, move_x, move_y
@@ -19808,12 +19843,17 @@ end
 local B = {}
 local dialog = nil
 
-local function on_custom_event(name, data)
+local function foreign_event(data)
 	local hero = Heroes.GetLocal()
 	local lp = Players and Players.GetLocal and Players.GetLocal() or nil
 	local my_pid = lp and Player and Player.GetPlayerID and Player.GetPlayerID(lp) or nil
-	if my_pid ~= nil and data.player_id ~= nil and data.player_id ~= my_pid then return end
-	if hero and data.entindex_hero ~= nil and data.entindex_hero ~= Entity.GetIndex(hero) then return end
+	if my_pid ~= nil and data.player_id ~= nil and data.player_id ~= my_pid then return true end
+	if hero and data.entindex_hero ~= nil and data.entindex_hero ~= Entity.GetIndex(hero) then return true end
+	return false
+end
+
+local function on_custom_event(name, data)
+	if foreign_event(data) then return end
 	if name == "interact_event_npc" then
 		local npc_nm = data.event_npc_name or ""
 		if npc_nm == SHOPKEEPER and dialog and dialog.npc == SHOPKEEPER and B and B.shop_panel_visible and B.shop_panel_visible() then
@@ -19838,6 +19878,8 @@ function build.OnPostReceivedNetMessage(msg)
 	local js = protobuf.decodeToJSONfromObject(msg.msg_object)
 	local name = js:match('"event_name":%s*"([^"]*)"')
 	if name == "on_affix_socket_changed" then
+		local data64 = js:match('"data":%s*"([^"]*)"')
+		if data64 and foreign_event(read_kv(from_base64(data64))) then return end
 		if B then
 			local now = os.clock()
 			B.socket_changed_at = now
