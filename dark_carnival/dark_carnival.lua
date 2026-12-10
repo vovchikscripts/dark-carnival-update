@@ -2067,7 +2067,8 @@ local function disabled(npc)
 	return NPC.IsStunned(npc) or NPC.HasState(npc, HEXED)
 end
 
-local seen = {}
+local seen, sent, chakram_spot = {}, {}, {}
+local largo_mem
 
 local function motion(npc)
 	local pos = Entity.GetAbsOrigin(npc)
@@ -2092,7 +2093,8 @@ local function motion(npc)
 end
 
 function fight.forget()
-	seen = {}
+	seen, sent, chakram_spot = {}, {}, {}
+	if largo_mem then largo_mem.in_fight_until, largo_mem.last_hit_fx_t = nil, 0 end
 end
 
 local function hittable(npc)
@@ -2368,8 +2370,6 @@ function fight.context(hero, units, focus, tag, push)
 	}
 end
 
-local sent = {}
-
 local function mark(ability)
 	sent[Entity.GetIndex(ability)] = GameRules.GetGameTime()
 end
@@ -2392,8 +2392,6 @@ local function ready(hero, ability)
 end
 
 local CHAKRAMS = {{"shredder_chakram", "shredder_return_chakram"}, {"shredder_chakram_2", "shredder_return_chakram_2"}}
-local chakram_spot = {}
-
 local function cast_point(ability, x, y, ctx)
 	Ability.CastPosition(ability, Vector(x, y, Entity.GetAbsOrigin(ctx.hero).z), false, ctx.push == true, true, ctx.tag)
 	mark(ability)
@@ -2787,7 +2785,7 @@ local function cast_friendly_item(item, beh, ctx, prefer_ally)
 end
 
 
-local largo_mem = {
+largo_mem = {
 	next_beat = 0, on = false, leave_at = nil, last_seen = 0,
 	toggled_on_at = 0, last_toggle = 0, song_since = nil,
 	ult_mode = nil, pending_toggle = nil,
@@ -5332,6 +5330,8 @@ function ext.reset()
 	ext.leave_countdown_at = nil
 	ext.leave_next_poll = 0
 	ext.leave_dc_cooldown = 0
+	ext.last_trigger, ext.last_ext_cast, ext.last_manual_prep, ext.last_manual_order = -10, -10, -10, nil
+	ext.block_cd, ext.umb_next_poll = 0, 0
 	shared.dodge_until = 0
 end
 
@@ -7777,7 +7777,7 @@ function plates.barrier_wait_spot(hero, entry_ref)
 	local t = now()
 	local pos = Entity.GetAbsOrigin(hero)
 	local cache = run.barrier_cache
-	if cache and t < cache.until_t and cache.pos and (cache.from - pos):Length2D() < 260 then
+	if cache and t < cache.until_t and (cache.from - pos):Length2D() < 260 then
 		return cache.pos
 	end
 	local z = pos.z
@@ -10755,6 +10755,7 @@ local function dodge_cast(hero)
 	local pos = Entity.GetAbsOrigin(hero)
 	local units = fight.enemies(hero, pos, 1200)
 	if #units == 0 then return end
+	size_up(units, hero)
 	local t = now()
 	local hx, hy = pos.x, pos.y
 	local hp = hp_frac(hero)
@@ -11947,7 +11948,7 @@ function side.reset_fx()
 	side.mbox_tries, side.mbox_bad, side.mbox_pos, side.mbox_last_move, side.mbox_saw_move = nil, nil, nil, nil, nil
 	side.mbox_started, side.mbox_saw_boxes, side.mbox_done, side.mbox_wait, side.mbox_mode, side.mbox_saw_spell, side.mbox_spell_has_charges = false, false, false, nil, nil, false, false
 	run.rope_fresh = true
-	run.had_crystal_at, run.crystal_yield_until = nil, nil
+	run.had_crystal_at, run.crystal_yield_until, run.crystal_click_t = nil, nil, nil
 	run.mbox_picking = false
 	shared.mbox_pick_phase = nil
 	shared.selfplay_mystery_until = nil
@@ -12846,7 +12847,7 @@ function sready.find_room_origin(hero, kind)
 		if best_o then return best_o end
 		for _, e in ipairs(Entities.GetAll()) do
 			if e ~= hero and Entity.IsEntity(e) and Entity.IsNPC(e) then
-				local un = Entity.GetUnitName(e)
+				local un = NPC.GetUnitName(e)
 				if un == cfg.logic then
 					local o = Entity.GetAbsOrigin(e)
 					local d = (o - pos):Length2D()
@@ -13045,7 +13046,7 @@ function sready.gather(hero, pos, anchor, opts)
 	sready.rope_mode = (opts and opts.rope) == true
 	sready.globe_mode = (opts and opts.globe) == true
 	local rope_from_old = (opts and opts.rope) and run.stage_start_pos ~= nil and plates.is_old_point(run.stage_start_pos, 650)
-	sready.exclude_start = (not run.in_airlock) and (not backstage_open()) and ((opts and opts.rope) and rope_from_old or plates.start_is_old())
+	sready.exclude_start = (not run.in_airlock) and (not backstage_open()) and (rope_from_old or (not (opts and opts.rope) and plates.start_is_old()))
 	sready.max_dz = 520
 	local peers, ready_peers, still_peers = sready.update_peers(hero, t, opts)
 	local strict = opts and opts.strict
@@ -14678,7 +14679,7 @@ function sready.log_once(hero, pos, ready_peers)
 			if d < 1800 then
 				local n = NPC.GetUnitName(npc) or ""
 				if n ~= "" and n ~= "npc_dota_thinker" and #units < 6 then
-					units[#units + 1] = string.format("%s@%.0f", n:gsub("^npc_dota_dark_carnival_", "dc_"), d)
+					units[#units + 1] = string.format("%s@%.0f", (n:gsub("^npc_dota_dark_carnival_", "dc_")), d)
 				end
 			end
 		end
@@ -14829,7 +14830,7 @@ function sready.advance_into_room(hero, label, opts)
 	local t = now()
 	local peers, ready_peers, still_peers = sready.update_peers(hero, t, opts)
 	local rope_from_old = (opts and opts.rope) and run.stage_start_pos ~= nil and plates.is_old_point(run.stage_start_pos, 650)
-	local start_p = (not run.in_airlock and not backstage_open() and ((opts and opts.rope) and rope_from_old or plates.start_is_old())) and run.stage_start_pos or nil
+	local start_p = (not run.in_airlock and not backstage_open() and (rope_from_old or (not (opts and opts.rope) and plates.start_is_old()))) and run.stage_start_pos or nil
 	local my_from_start = start_p and (pos - start_p):Length2D() or 0
 	local is_mys = opts and opts.mystery
 	local is_brawl = opts and opts.brawl
@@ -14903,7 +14904,8 @@ function sready.advance_into_room(hero, label, opts)
 			run.arrow,
 			spot.arena_center and spot.arena_center(hero, pos),
 		}
-		for _, cand in ipairs(cands) do
+		for ci = 1, 8 do
+			local cand = cands[ci]
 			if cand and not is_old(cand) and (cand - pos):Length2D() > 260 and plates.near_path_ok(pos, cand, 160) then
 				dest = cand
 				break
@@ -17209,11 +17211,14 @@ function selfplay.OnGameEnd()
 	run.spot, run.mv, run.stuck_dirs, run.ground, run.last_move, run.buff_check = nil, nil, nil, nil, nil, nil
 	run.next_beat, run.next_ground, run.next_dodge_cast, run.next_pickup_scan, run.boss_walk_next = nil, nil, nil, nil, nil
 	run.rush_commit_until, run.rush_blk_at, run.door_hyst, run.last_boss_pos, run.last_boss_seen, run.boss_killed_at = nil, nil, nil, nil, nil, nil
+	run.next_gm_scan, run.gamemode, run.roshan_cache, run.hazard_hold, run.hazard_slide, run.chest_stick = nil, nil, nil, nil, nil, nil
 	shared.kiting_until = 0
 	Config.WriteString("dc_shared", "shop_done", "")
 	run.wall_cells, run.walls, run.path, run.progress, run.hold_override, run.goal_stuck, run.safe, run.hold = nil, nil, nil, nil, nil, nil, nil, nil
 	run.exit_cache, run.exit_last, run.wall_reset_at, run.bad_targets, run.wd = nil, nil, nil, nil, nil
 	run.plate_avoid, run.plate_entered_at, run.plate_overlap_since, run.plate_peer_t = nil, nil, nil, nil
+	run.last_train, run.train_fails, run.train_blocked, run.gamemode, run.next_gm_scan = nil, nil, {}, nil, nil
+	run.roshan_cache, run.walk, run.nav_stick, run.pickup_watch, run.boss_samples, run.boss_hopeless = nil, nil, nil, nil, nil, nil
 	ext.last_ds_all, ext.cb_dodger_next, ext.sess_reconn_tries = 0, 0, 0
 	if STATS and STATS.check_version then STATS.check_version(false) end
 	shared.shop_entindex = nil
@@ -19879,7 +19884,8 @@ function build.OnPostReceivedNetMessage(msg)
 	local name = js:match('"event_name":%s*"([^"]*)"')
 	if name == "on_affix_socket_changed" then
 		local data64 = js:match('"data":%s*"([^"]*)"')
-		if data64 and foreign_event(read_kv(from_base64(data64))) then return end
+		local kv = data64 and read_kv(from_base64(data64))
+		if kv and foreign_event(kv) then return end
 		if B then
 			local now = os.clock()
 			B.socket_changed_at = now
@@ -22462,7 +22468,7 @@ local function slot_change(item, consumed, state, prof, v, fallback_cost, is_pin
 	local is_instant_combine = (used_n == 0 and pair_auto == true and c_pair ~= nil)
 	local is_stage_sibling = (used_n == 0 and not is_instant_combine and c_pair ~= nil and (pair_miss or 0) <= 1)
 	local guided_tight = (c_parent ~= nil and c_depth == 1) or (c_pair ~= nil and (pair_miss or 99) <= 1)
-	if not B.cap_allows(item, used_n, state, is_core, c, c_pair ~= nil, is_pinned) then
+	if not B.cap_allows(item, used_n, state, is_core, c, c_pair ~= nil, is_pinned, v) then
 		return -9999, bw * mult, nil, used_eq, used_bp, nil, mult, tag .. "+cap", is_core, used_n
 	end
 
@@ -22634,7 +22640,7 @@ local function item_title(item)
 end
 
 
-local shop = {offers = {}, specials = {scrolls = {}, offers = {}}, next = 0, money = 0, lines = {}, profile_enabled = false,
+local shop = {offers = {}, specials = {scrolls = {}, offers = {}}, counts = {}, next = 0, money = 0, lines = {}, profile_enabled = false,
 	profile = {report_at = 0, read_total = 0, read_peak = 0, read_count = 0, draw_total = 0, draw_peak = 0, draw_count = 0}}
 
 do
@@ -24108,7 +24114,8 @@ end
 
 local net = __require("assets.dc_net")
 
-local buyer = {next = 0, gold = nil, key = nil, misses = 0, way = 1, done = false, visit = nil, skip = {}, bought_at = {}}
+local buyer = {next = 0, gold = nil, key = nil, misses = 0, way = 1, done = false, visit = nil, skip = {}, bought_at = {}, crafted_items = {}}
+B.crafted_items = buyer.crafted_items
 
 local function selfplay_on()
 	local w = PAGES.find(PAGES.autoplay, "Self-Play", "Enable")
@@ -26853,7 +26860,7 @@ function build.OnGameEnd()
 	B.locked_slots = {}
 	B.guess_sock_next, B.guess_full, B.perm_reset_sig = nil, nil, nil
 	buyer.crafted_items = {}
-	B.crafted_items = {}
+	B.crafted_items = buyer.crafted_items
 	B._gm = nil
 	Config.WriteString("dc_shared", "shop_done", "")
 end
@@ -27406,7 +27413,7 @@ function helper.OnUpdate()
 		markers.roshan, markers.objectives = nil, {}
 		return
 	end
-	local now = GlobalVars.GetCurTime()
+	local now = os.clock()
 	if ui.roshan:Get() or ui.objectives:Get() then
 		scan_markers(now)
 	end
