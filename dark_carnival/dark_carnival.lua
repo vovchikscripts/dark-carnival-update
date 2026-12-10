@@ -25737,6 +25737,10 @@ function B.try_auto_socket_loose(sync_only)
 			local fc = (B.bad_affix_fails[pm.affix] or 0) + 1
 			B.bad_affix_fails[pm.affix] = fc
 			if fc >= 2 then
+				if pm.guessed_sock and pm.dest_item then
+					B.guess_full = B.guess_full or {}
+					B.guess_full[pm.dest_item] = true
+				end
 				B.perm_bad_affixes[pm.affix] = t
 				B.bad_affixes[pm.affix] = t
 				B.no_grid_sock_try = nil
@@ -25811,7 +25815,14 @@ function B.try_auto_socket_loose(sync_only)
 		B.sockets_full_sig = nil
 		B.bad_affixes = {}
 		B.inv_sig_changed_at = t
-		if B.perm_bad_affixes and next(B.perm_bad_affixes) then
+		local msig = ""
+		for sl = 0, 5 do
+			local it_m = NPC.GetItemByIndex(hero, sl)
+			msig = msig .. (it_m and Entity.GetIndex(it_m) or 0) .. ","
+		end
+		local main_changed = msig ~= B.perm_reset_sig
+		B.perm_reset_sig = msig
+		if main_changed and B.perm_bad_affixes and next(B.perm_bad_affixes) then
 			for pidx in pairs(B.perm_bad_affixes) do
 				if cur[pidx] and not B.slotted_affixes[pidx] then B.deferred_loose[pidx] = true end
 			end
@@ -25844,7 +25855,7 @@ function B.try_auto_socket_loose(sync_only)
 		local prof_s = hero_profile(v_s)
 		for sl = 0, 5 do
 			local it_c = NPC.GetItemByIndex(hero, sl)
-			if it_c then
+			if it_c and not (B.guess_full and B.guess_full[Entity.GetIndex(it_c)]) then
 				local ks = B.keep_score(Ability.GetName(it_c), prof_s, v_s, nil)
 				if ks > best_keep then
 					best_keep = ks
@@ -26320,7 +26331,7 @@ local function auto_buy()
 			local exp_c = buyer.active and (buyer.active.cost or buyer.active.price)
 			if rr_c and rr_c > 0 and buyer.active and buyer.active.kind ~= "reroll"
 				and math.abs(spent - rr_c) <= 2
-				and (not exp_c or math.abs(spent - exp_c) >= 20) then
+				and exp_c and math.abs(spent - exp_c) >= 20 then
 				Log.Write(string.format("[Build] Списано %dg (= цена реролла %dg вместо %s) — обновляем витрину лавки",
 					math.floor(spent), math.floor(rr_c), tostring(buyer.last_part_name or buyer.key or "?")))
 				if buyer.active.kind == "scroll" then buyer.socket = nil end
@@ -26755,6 +26766,7 @@ function build.OnUpdate()
 			buyer.bought_at = {}
 			buyer.active, buyer.last_part_name, buyer.plan_logged, buyer.zero_gold_tries = nil, nil, false, 0
 			buyer.craft_expect, buyer.craft_disabled = nil, false
+			B.craft_cid_miss = nil
 		buyer.swaps, buyer.next_swap_t = 0, 0
 			buyer.rerolls, buyer.free_rerolls, buyer.reroll_wait, buyer.reroll_blocked = 0, 0, nil, false
 			B.shop_rerolls_done = 0
@@ -26797,7 +26809,7 @@ function build.OnGameEnd()
 	B.loose_click_sig, B.loose_open_tries, B.loose_open_next, B.close_grid_plan, B.match_seen_at = nil, {}, 0, nil, nil
 	B.slotted_affixes, B.bad_affixes, B.shop_new_affixes, B.pending_loose_move, B.last_filled_total, B.socket_changed_at, B.no_grid_sock_try = {}, {}, {}, nil, nil, nil, nil
 	B.locked_slots = {}
-	B.guess_sock_next = nil
+	B.guess_sock_next, B.guess_full, B.perm_reset_sig = nil, nil, nil
 	buyer.crafted_items = {}
 	B.crafted_items = {}
 	B._gm = nil
