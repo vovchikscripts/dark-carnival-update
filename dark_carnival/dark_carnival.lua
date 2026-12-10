@@ -4689,6 +4689,10 @@ end
 -- The lobby carries the difficulty the party picked; replays count it from 1 (Clown).
 function M.read_difficulty()
 	if M.difficulty then return M.difficulty end
+	-- view() runs every frame: while the field is missing, fetch and parse the lobby JSON at most once a second
+	local now = os.clock()
+	if now < (M.difficulty_retry or 0) then return nil end
+	M.difficulty_retry = now + 1.0
 	local ok, raw = pcall(GameRules.GetLobbyObjectJson)
 	local level = ok and type(raw) == "string" and tonumber(raw:match('"custom_difficulty"%s*:%s*(%d+)'))
 	if level then M.difficulty = tostring(level + 1) end
@@ -4793,7 +4797,7 @@ function M.view(npc)
 	local v = M.views[cache_key]
 	if v then return v end
 	local by = hero.by_difficulty or {}
-	local key = diff and by[diff] and by[diff].games >= MIN_GAMES and diff or "all"
+	local key = diff and by[diff] and (by[diff].games or 0) >= MIN_GAMES and diff or "all"
 	if not by[key] then return nil end
 	v = make_view(by[key], key)
 	M.views[cache_key] = v
@@ -4852,7 +4856,7 @@ end
 ---@param unit string npc_dota_dark_carnival_funhouse_event_npc_*
 function M.npc_kind(unit)
 	local short = unit:gsub("^npc_dota_dark_carnival_funhouse_event_npc_", "")
-	if short:find("crumpy", 1, true) then return "SouvenirDealer" end
+	if short:find("crumpy", 1, true) then return "SouvenirDealer", short end
 	return (short:gsub("_(%a)", string.upper):gsub("^%a", string.upper)), short
 end
 
@@ -4914,7 +4918,7 @@ end
 --#endregion
 
 function M.reset()
-	M.difficulty = nil
+	M.difficulty, M.difficulty_retry = nil, nil
 	M.views = {}
 end
 
@@ -6132,7 +6136,7 @@ local function order(kind, target, pos, ability, skip_clip)
 	local chase = kind == ORDER.DOTA_UNIT_ORDER_ATTACK_TARGET and target
 	-- not with mobs on us: holding at a hazard's edge gets the hero boxed in
 	local from = Entity.GetAbsOrigin(hero)
-	local pressed = (walk or chase) and #fight.enemies(hero, from, 450) >= 2
+	local pressed = mode ~= 0 and (walk or chase) and #fight.enemies(hero, from, 450) >= 2
 	-- skip_clip: "interact right-click" (outpost capture / unicycle & globe mount / chest channel) MUST stay
 	-- an ATTACK_TARGET order — hazard_clip would otherwise rewrite it into a harmless MOVE_TO_POSITION!
 	if mode ~= 0 and ((walk and pos) or chase) and not pressed and not skip_clip then
@@ -6640,6 +6644,7 @@ local function on_event(name, data)
 		end
 		run.last_boss_pos, run.boss_center_pt = nil, nil
 		run.opened_chests, run.chest_watch, run.chest_loot_until, run.channel_wait = {}, nil, nil, nil
+		run.obj_done, run.outpost_abort_at = nil, nil
 		run.pickup_watch, run.pickup_skip_temp = nil, {}
 		run.stage_start_at = now()
 		run.stage_start_pos = hero and Entity.GetAbsOrigin(hero) or run.stage_start_pos
@@ -8230,17 +8235,9 @@ local function ensure_path(pos, goal, force)
 	if not points then
 		points, plen = find_path(pos, goal, false, true, 2800, 36)
 	end
-	-- Fast native C++ GridNav fallback before any expensive raw retry
-	if not points then
-		local path = GridNav.BuildPath(pos, goal, false)
-		if path and #path > 0 then
-			local last_pt = path[#path]
-			if (last_pt - goal):Length2D() < 340 or (last_pt - pos):Length2D() > 180 then
-				points, plen = plates.simplify_path(pos, path)
-			end
-		end
-	end
-	-- Self-heal: if learned walls sealed off the only corridor, retry on raw GridNav and clear them
+	-- Self-heal: if learned walls sealed off the only corridor, retry on raw GridNav and clear them.
+	-- Must run BEFORE the engine fallback: BuildPath ignores learned walls and nearly always returns a route,
+	-- so placed after it this never fired and phantom walls kept narrow corridors sealed for 40s.
 	if not points and run.wall_cells and next(run.wall_cells) and t >= (run.wall_reset_at or 0) then
 		local raw_pts, raw_len = find_path(pos, goal, true, true, 2800, 36)
 		if raw_pts then
@@ -8249,8 +8246,19 @@ local function ensure_path(pos, goal, force)
 			run.wall_reset_at = t + 6
 			points, plen = raw_pts, raw_len
 			log("cleared learned walls that blocked the corridor")
-		elseif exhausted then
+		else
+			-- unreachable even without learned walls: don't re-run the raw search on every rebuild
 			run.wall_reset_at = t + 4
+		end
+	end
+	-- Fast native C++ GridNav fallback
+	if not points then
+		local path = GridNav.BuildPath(pos, goal, false)
+		if path and #path > 0 then
+			local last_pt = path[#path]
+			if (last_pt - goal):Length2D() < 340 or (last_pt - pos):Length2D() > 180 then
+				points, plen = plates.simplify_path(pos, path)
+			end
 		end
 	end
 	-- Cache failed lookups longer (2.2s) so unreachable targets never re-run A* every frame
@@ -10662,15 +10670,23 @@ end
 -- how cornered a spot is: walls around it at two distances
 local OPEN_DIRS = {}
 for i = 0, 7 do OPEN_DIRS[#OPEN_DIRS + 1] = {math.cos(i * math.pi / 4), math.sin(i * math.pi / 4)} end
-local function closed_cost(x, y, z, pushing)
+-- cx/cy/esc_k (optional): crowd centre; walls on the far side from it are the way out, so they weigh more
+local function closed_cost(x, y, z, pushing, cx, cy, esc_k)
 	local c = 0
 	local u_near = pushing and 0.05 or 0.3
 	local u_far = pushing and 0.02 or 0.1
+	local ex, ey = 0, 0
+	if esc_k and esc_k > 0 then
+		local l = math.max(1, fight.dist(x, y, cx, cy))
+		ex, ey = (x - cx) / l, (y - cy) / l
+	end
 	for _, d in ipairs(OPEN_DIRS) do
 		local ax, ay, bx, by = x + d[1] * 350, y + d[2] * 350, x + d[1] * 700, y + d[2] * 700
-		if blocked(ax, ay, z) then c = c + 0.6
+		-- a wall on the way out (away from the crowd) = dead end, not just a wall nearby
+		local m = (d[1] * ex + d[2] * ey > 0.38) and (1 + esc_k) or 1
+		if blocked(ax, ay, z) then c = c + 0.6 * m
 		elseif not known_ground(ax, ay) then c = c + u_near
-		elseif blocked(bx, by, z) then c = c + 0.25
+		elseif blocked(bx, by, z) then c = c + 0.25 * m
 		elseif not known_ground(bx, by) then c = c + u_far end
 	end
 	return c
@@ -10783,6 +10799,18 @@ end
 local function best_spot(hx, hy, z, units, margin, goal, pull)
 	local pushing = goal ~= nil and (pull or 0) >= 0.8
 	local unknown_pen = pushing and 0.08 or 0.6
+	-- crowd centre: spots whose way further from it is walled are dead ends (bug: cornered while kiting)
+	local cx, cy, esc_k = 0, 0, 0
+	if not pushing then
+		local cw = 0
+		for _, u in ipairs(units) do
+			local th = u.threat or 0
+			if th > 0 and fight.dist(hx, hy, u.x, u.y) < 900 then
+				cx, cy, cw = cx + u.x * th, cy + u.y * th, cw + th
+			end
+		end
+		if cw > 0 then cx, cy, esc_k = cx / cw, cy / cw, math.min(3, cw / 2.5) end
+	end
 	local function goal_cost(x, y)
 		if not goal then return 0 end
 		return pull * fight.dist(x, y, goal.x, goal.y) / 150
@@ -10793,7 +10821,7 @@ local function best_spot(hx, hy, z, units, margin, goal, pull)
 		lane_sum = lane_sum + lanes[i]
 	end
 	local LANE = 0.25
-	local here = spot_cost(hx, hy, units, margin, nil, 0, 0) + LANE * lane_sum / #RING + goal_cost(hx, hy) + closed_cost(hx, hy, z, pushing)
+	local here = spot_cost(hx, hy, units, margin, nil, 0, 0) + LANE * lane_sum / #RING + goal_cost(hx, hy) + closed_cost(hx, hy, z, pushing, cx, cy, esc_k)
 	local best_x, best_y, best_c = hx, hy, here
 	-- best place to go even when staying looks as good: evading can't stand still
 	local move_x, move_y, move_c
@@ -10803,7 +10831,7 @@ local function best_spot(hx, hy, z, units, margin, goal, pull)
 			local x, y = hx + math.cos(a) * r, hy + math.sin(a) * r
 			if walkable(x, y, z, hx, hy) then
 				local c = spot_cost(x, y, units, margin, nil, 0, 0) + r / 600 + LANE * lanes[i] + goal_cost(x, y) + stuck_cost(hx, hy, x, y)
-					+ closed_cost(x, y, z, pushing) + (known_ground(x, y) and 0 or unknown_pen)
+					+ closed_cost(x, y, z, pushing, cx, cy, esc_k) + (known_ground(x, y) and 0 or unknown_pen)
 				if c < best_c then best_x, best_y, best_c = x, y, c end
 				if not move_c or c < move_c then move_x, move_y, move_c = x, y, c end
 			end
@@ -10818,7 +10846,7 @@ local function best_spot(hx, hy, z, units, margin, goal, pull)
 		if not pulls_back then
 			local a = math.atan(spot.y - hy, spot.x - hx)
 			local c = spot_cost(spot.x, spot.y, units, margin, nil, 0, 0) + LANE * lane_cost(hx, hy, z, a, units, pushing) + goal_cost(spot.x, spot.y)
-				+ stuck_cost(hx, hy, spot.x, spot.y) + closed_cost(spot.x, spot.y, z, pushing)
+				+ stuck_cost(hx, hy, spot.x, spot.y) + closed_cost(spot.x, spot.y, z, pushing, cx, cy, esc_k)
 			if c <= best_c + 0.25 then best_x, best_y, best_c = spot.x, spot.y, c end
 		end
 	end
@@ -18553,6 +18581,12 @@ function selfplay.OnGameEnd()
 	run.plate_unmet_since, run.shop_click_at = nil, nil
 	run.explore_steps, run.plate_settled, run.plate_recheck, run.plate_ready_cnt = 0, nil, nil, 0
 	run.revive_cast, run.revive_step, run.revive_at, run.revive_done_at, run.next_fast_dodge_cast = nil, 0, nil, nil, nil
+	-- GameRules time restarts at 0 next match: stale throttles would freeze think / force endless kiting
+	run.next_think, run.next_order, run.revived, run.outpost_abort_at, run.anim, run.swing = 0, 0, nil, nil, nil, nil
+	run.spot, run.mv, run.stuck_dirs, run.ground, run.last_move, run.buff_check = nil, nil, nil, nil, nil, nil
+	run.next_beat, run.next_ground, run.next_dodge_cast, run.next_pickup_scan, run.boss_walk_next = nil, nil, nil, nil, nil
+	run.rush_commit_until, run.rush_blk_at, run.door_hyst, run.last_boss_pos, run.last_boss_seen, run.boss_killed_at = nil, nil, nil, nil, nil, nil
+	shared.kiting_until = 0
 	Config.WriteString("dc_shared", "shop_done", "")
 	run.wall_cells, run.walls, run.path, run.progress, run.hold_override, run.goal_stuck, run.safe, run.hold = nil, nil, nil, nil, nil, nil, nil, nil
 	run.exit_cache, run.exit_last, run.wall_reset_at, run.bad_targets, run.wd = nil, nil, nil, nil, nil
@@ -18993,7 +19027,7 @@ local function plan_for(hero_name, points)
 						b_sum = b_sum + (node_score[nkey] or 0)
 						-- Tiny cost damping (0.12, was 0.35) so 3- and 6-cost imbalance nodes are no longer
 						-- priced out of the value-per-point race. Winrate-first value, sqrt popularity.
-						local vpp = b_sum / math.pow(b_cost, 0.12)
+						local vpp = b_sum / (b_cost ^ 0.12)
 						if vpp > best_val then
 							best_row, best_len, best_val, best_cost = rname, step, vpp, b_cost
 						end
@@ -19613,6 +19647,7 @@ end
 
 function combo.OnGameEnd()
 	shown = ""
+	state.next_action, state.next_attack, state.attack_target, state.next_list = 0, 0, nil, 0
 	fight.forget()
 end
 --#endregion
@@ -19847,12 +19882,15 @@ local sizes, sizes_n = {}, 0
 ---@param text string
 ---@return Vec2
 local function measure(size, text)
-	local key = size .. "\0" .. text
-	local v = sizes[key]
+	-- sizes[size][text]: cache hits build no key string every frame
+	local by_size = sizes[size]
+	local v = by_size and by_size[text]
 	if v then return v end
 	if sizes_n > 4000 then sizes, sizes_n = {}, 0 end
+	by_size = sizes[size]
+	if not by_size then by_size = {}; sizes[size] = by_size end
 	v = Render.TextSize(font, size, text)
-	sizes[key] = v
+	by_size[text] = v
 	sizes_n = sizes_n + 1
 	return v
 end
@@ -22152,6 +22190,8 @@ local function read_craftable_specials(specials, counts)
 
 	-- Method 1: known / probable Panorama container IDs (note: exact ID can be verified via dc_action_dumper.lua)
 	local craft_box = nil
+	B.craft_cid_miss = B.craft_cid_miss or {}
+	local cid_now = os.clock()
 	for _, cid in ipairs({
 		"CraftableItemsContainer", "CraftableFromInventory", "CraftableContainer",
 		"InventoryCraftContainer", "CraftableRecipesContainer", "CraftableItems",
@@ -22161,8 +22201,13 @@ local function read_craftable_specials(specials, counts)
 		"ShopCraftableContainer", "BottomCraftContainer", "CraftableRow", "CraftableRecipes",
 		"RecipeBar", "CraftableBar",
 	}) do
-		local c = find(cid) or (shop_root.FindChildTraverse and shop_root:FindChildTraverse(cid))
-		if c and c:IsVisible() then craft_box = c break end
+		-- Each miss costs two full Panorama tree walks (DotaHud + shop_root); read_shop runs every 0.3-1s,
+		-- so 21 absent ids caused periodic shop FPS hitches. Skip ids that were absent for a few seconds.
+		if (B.craft_cid_miss[cid] or 0) <= cid_now then
+			local c = find(cid) or (shop_root.FindChildTraverse and shop_root:FindChildTraverse(cid))
+			if c and c:IsVisible() then craft_box = c break end
+			if not c then B.craft_cid_miss[cid] = cid_now + 8 end
+		end
 	end
 
 	-- Method 2: locate "CRAFTABLE FROM INVENTORY" (EN/RU) label inside shop_root and inspect its row container
@@ -24834,8 +24879,7 @@ local function image(path)
 	return handle or nil
 end
 
-local function item_icon(item)
-	if not item then return nil end
+local function load_item_icon(item)
 	if item:find("^item_recipe_") then return image("panorama/images/items/recipe_png.vtex_c") end
 	local relic = item:match("^item_dark_carnival_relic_(.+)$")
 	if relic then
@@ -24846,6 +24890,18 @@ local function item_icon(item)
 	local data = ITEM_DATA[item]
 	local tex = data and data.tex or item:sub(6):gsub("^dc_", "")
 	return image("panorama/images/items/" .. tex .. "_png.vtex_c")
+end
+
+-- handle per item: the guide draws ~30 icons a frame, build each path once
+local item_icons = {}
+local function item_icon(item)
+	if not item then return nil end
+	local handle = item_icons[item]
+	if handle == nil then
+		handle = load_item_icon(item) or false
+		item_icons[item] = handle
+	end
+	return handle or nil
 end
 
 local function draw_image(handle, x, y, w, h, alpha, gray)
@@ -24882,15 +24938,22 @@ end
 -- {"63.0%", "win", color, note = "13 runs"} -> "63.0% win · 13 runs"
 local TAG_H = 20
 
+-- tags live in the card's cached visual: compute tail and width once
 local function tag_tail(tag)
-	if tag[2] and tag.note then return tag[2] .. " · " .. tag.note end
+	if tag[2] and tag.note then
+		local tail = tag.tail
+		if not tail then tail = tag[2] .. " · " .. tag.note; tag.tail = tail end
+		return tail
+	end
 	return tag[2] or tag.note
 end
 
 local function tag_width(tag)
+	if tag.w then return tag.w end
 	local w = 16 + measure(12, tag[1]).x
 	local tail = tag_tail(tag)
 	if tail then w = w + 5 + measure(11, tail).x end
+	tag.w = w
 	return w
 end
 
@@ -25029,9 +25092,12 @@ local function draw_card(offer, c, v)
 		visual = {view = v, aug_fit = offer.aug_fit, core = core, part = part, label = label, tags = tags}
 		offer.visual = visual
 	end
-	-- owned items get no frame
+	-- owned items get no frame; shop.counts is rebuilt by read_shop, so recount only then
 	local core, part = visual.core, visual.part
-	if core and B.same_count(shop.counts, offer.item) == 0 then
+	if visual.owned == nil or visual.counts ~= shop.counts then
+		visual.counts, visual.owned = shop.counts, B.same_count(shop.counts, offer.item)
+	end
+	if core and visual.owned == 0 then
 		if part then
 			frame_rect(r.x + 1, r.y + 1, r.w - 2, r.h - 2, Color(GOLD.r, GOLD.g, GOLD.b, 130), 8, 1.5)
 			ribbon(r, visual.label)
@@ -25087,8 +25153,14 @@ end
 --#region Build guide
 local GUIDE_W, GUIDE_PAD = 300, 12
 
+local spell_icons = {}
 local function spell_icon(ability)
-	return image("panorama/images/spellicons/" .. ability:gsub("_dc$", "") .. "_png.vtex_c")
+	local handle = spell_icons[ability]
+	if handle == nil then
+		handle = image("panorama/images/spellicons/" .. ability:gsub("_dc$", "") .. "_png.vtex_c") or false
+		spell_icons[ability] = handle
+	end
+	return handle or nil
 end
 
 -- section title: small caps, centred, a line on each side
@@ -25191,7 +25263,7 @@ local function draw_guide(fr, c, v)
 	local now = os.clock()
 	local g = guide_cache
 	if now >= g.at or g.v ~= v or g.x ~= x then
-		g = {at = now + 0.5, v = v, x = x}
+		g = {at = now + 0.5, v = v, x = x, labels = {}}
 		g.core, g.situational, g.souvenirs, g.augments = guide_lists(v)
 		g.steps, g.spent = guide_skills(hero, v)
 		guide_cache = g
@@ -25226,8 +25298,12 @@ local function draw_guide(fr, c, v)
 					draw_image(spell_icon(a.ability), ix, y, 26, 26)
 					local host = a.hosts and a.hosts[1]
 					local text_w = inner - 34 - (host and 40 or 0)
-					local label = a.label or a.augment
-					while #label > 1 and measure(12, label).x > text_w do label = label:sub(1, -2) end
+					local label = g.labels[a]
+					if not label then
+						label = a.label or a.augment
+						while #label > 1 and measure(12, label).x > text_w do label = label:sub(1, -2) end
+						g.labels[a] = label
+					end
 					Render.Text(font, 12, label, Vec2(ix + 34, y + 1), Color(225, 225, 230, 255))
 					Render.Text(font, 11, STATS.pct(a.wr) .. " " .. S.win_word, Vec2(ix + 34, y + 15), STATS.tone(a.wr, v.data.wr))
 					if host then draw_image(item_icon(host), ix + inner - 36, y + 1, 36, 26) end
@@ -26267,6 +26343,7 @@ end
 
 -- Auto-click helper for "CRAFTABLE FROM INVENTORY:" recipe buttons (fallback when recipe ID is unknown)
 B.BUY_CRAFT_JS = [[
+(function(){
 try {
   var root = $.GetContextPanel();
   var badRe = /(life|reroll|refresh|replace|tome|socket|scroll|enchant|lock|pin|tool|жизн|обнов|переброс|заменит|сменит|свиток|свитк|сокет|ячейк|реролл|книг|фолиант|примочк|закреп)/i;
@@ -26310,6 +26387,7 @@ try {
     $.DispatchEvent('Activated', tgt, 'mouse');
   }
 } catch (e) {}
+})();
 ]]
 
 -- Auto-click helper for "CRAFTABLE FROM INVENTORY:" recipe buttons (Way 2: root search by itemname / price / index)
@@ -26318,6 +26396,7 @@ function B.buy_craft_by_root_js(craft_idx, item_name, price)
 	if not (hud and hud:IsValid()) then return false end
 	local safe_name = tostring(item_name or ""):gsub("[^%w_]", "")
 	local js = string.format([[
+(function(){
 try {
   var hud = $.GetContextPanel();
   var basic = hud && hud.FindChildTraverse ? hud.FindChildTraverse('BasicItemsContainer') : null;
@@ -26416,6 +26495,7 @@ try {
   }
   if (pick && wantIdx >= -1) $.DispatchEvent('Activated', pick, 'mouse');
 } catch (e) {}
+})();
 ]], safe_name, math.floor(price or 0), math.floor(craft_idx or 0))
 	local ok = pcall(Engine.RunScript, js, hud)
 	return ok == true
@@ -27251,10 +27331,14 @@ local function socket_step()
 	local job = buyer.socket
 	if not job then return end
 	local t = os.clock()
+	local cur
 	-- If loose auto-socketing already moved the just-bought affix into a socket, clear silently without a 2.8s timeout!
-	if job.started and B.socket_changed_at and B.socket_changed_at > job.started + 0.05 and (t - job.started) >= 0.45 then
+	-- Abilities.GetAll() is heavy: scan at the job.next pace (0.3s) and at the deadline, not every frame
+	if job.started and B.socket_changed_at and B.socket_changed_at > job.started + 0.05 and (t - job.started) >= 0.45
+		and (t >= (job.next or 0) or t > job.until_t) then
+		cur = affix_set()
 		local has_new = false
-		for idx in pairs(affix_set()) do
+		for idx in pairs(cur) do
 			if not job.before[idx] then has_new = true break end
 		end
 		if not has_new then
@@ -27275,7 +27359,7 @@ local function socket_step()
 	if t < (job.next or 0) then return end
 	job.next = t + 0.3
 	local new
-	for idx in pairs(affix_set()) do
+	for idx in pairs(cur or affix_set()) do
 		if not job.before[idx] then new = idx break end
 	end
 	if not new then return end
@@ -27543,6 +27627,11 @@ function B.try_auto_socket_loose(sync_only)
 		if pm.acked and elapsed >= 0.16 then
 			B.pending_loose_move = nil
 			B.slotted_affixes[pm.affix] = true
+			-- guessed socket is now taken: the next grid-less augment goes to this item's next socket
+			if pm.guessed_sock and pm.dest_item then
+				B.guess_sock_next = B.guess_sock_next or {}
+				B.guess_sock_next[pm.dest_item] = (pm.sock_idx or 0) + 1
+			end
 			if gview and filled_total > (pm.filled_before or 0) then
 				Log.Write(string.format("[Build] Подтверждена авто-вставка примочки #%d (%s) — занятых сокетов: %d -> %d",
 					math.floor(pm.affix), tostring(pm.short or "?"), math.floor(pm.filled_before or 0), math.floor(filled_total)))
@@ -27641,6 +27730,15 @@ function B.try_auto_socket_loose(sync_only)
 		B.sockets_full_sig = nil
 		B.bad_affixes = {}
 		B.inv_sig_changed_at = t
+		-- New item/upgrade = new empty sockets: give augments that failed twice (perm_bad, 360s) one more try,
+		-- otherwise a single early refusal leaves that augment unsocketed for the rest of the act.
+		if B.perm_bad_affixes and next(B.perm_bad_affixes) then
+			for pidx in pairs(B.perm_bad_affixes) do
+				if cur[pidx] and not B.slotted_affixes[pidx] then B.deferred_loose[pidx] = true end
+			end
+			B.perm_bad_affixes, B.bad_affix_fails = {}, {}
+			B.no_grid_sock_try = nil
+		end
 		local qset = {}
 		for _, qidx in ipairs(B.loose_queue or {}) do qset[qidx] = true end
 		for didx in pairs(B.deferred_loose) do
@@ -27674,7 +27772,7 @@ function B.try_auto_socket_loose(sync_only)
 				local ks = B.keep_score(Ability.GetName(it_c), prof_s, v_s, nil)
 				if ks > best_keep then
 					best_keep = ks
-					best_sock = {item = it_c, slot = sl, sock = {index = 0}}
+					best_sock = {item = it_c, slot = sl, sock = {index = B.guess_sock_next and B.guess_sock_next[Entity.GetIndex(it_c)] or 0}}
 				end
 			end
 		end
@@ -27832,7 +27930,7 @@ function B.try_auto_socket_loose(sync_only)
 	if target_aff then
 		local sock_idx = best_sock.sock.index
 		if guessed_sock and B.no_grid_sock_try and B.no_grid_sock_try[target_aff.idx] then
-			sock_idx = B.no_grid_sock_try[target_aff.idx]
+			sock_idx = sock_idx + B.no_grid_sock_try[target_aff.idx]
 		end
 		local short_nm = target_aff.name:gsub("^item_dark_carnival_affix_", "")
 		B.pending_loose_move = {
@@ -27842,6 +27940,8 @@ function B.try_auto_socket_loose(sync_only)
 			sent_at = t,
 			acked = false,
 			guessed_sock = guessed_sock,
+			dest_item = Entity.GetIndex(best_sock.item),
+			sock_idx = sock_idx,
 		}
 		B.loose_open_next = t + 0.55
 		B.loose_next = t + 0.25
@@ -28166,7 +28266,7 @@ local function auto_buy()
 					return
 				end
 			end
-			local rr_c = shop.specials and shop.specials.reroll_cost
+			local rr_c = shop.specials and shop.specials.reroll
 			local exp_c = buyer.active and (buyer.active.cost or buyer.active.price)
 			if rr_c and rr_c > 0 and buyer.active and buyer.active.kind ~= "reroll"
 				and math.abs(spent - rr_c) <= 2
@@ -28619,8 +28719,9 @@ function build.OnUpdate()
 	-- the socket prompt may replace the shop view, so this runs whether or not the shop reads open
 	B.tick_close_grid()
 	if buyer.socket then socket_step() end
-	local buying = shop_open() and selfplay_on()
-	if shop_open() then refresh_shop() end
+	local open = shop_open()
+	local buying = open and selfplay_on()
+	if open then refresh_shop() end
 	if buying then
 		if buyer.visit ~= dialog.opened then
 			buyer.visit, buyer.done, buyer.gold, buyer.key, buyer.misses, buyer.way, buyer.skip = dialog.opened, false, nil, nil, 0, 1, {}
@@ -28671,6 +28772,7 @@ function build.OnGameEnd()
 	B.loose_click_sig, B.loose_open_tries, B.loose_open_next, B.close_grid_plan, B.match_seen_at = nil, {}, 0, nil, nil
 	B.slotted_affixes, B.bad_affixes, B.shop_new_affixes, B.pending_loose_move, B.last_filled_total, B.socket_changed_at, B.no_grid_sock_try = {}, {}, {}, nil, nil, nil, nil
 	B.locked_slots = {}
+	B.guess_sock_next = nil
 	buyer.crafted_items = {}
 	B.crafted_items = {}
 	B._gm = nil
